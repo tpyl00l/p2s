@@ -48,7 +48,8 @@ class HubHttpTest(unittest.TestCase):
             "SESSION_SECRET": "test-secret",
             "AGENT_TOKEN": "test-agent-token",
         })
-        for name in ("INSTABOX_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+        for name in ("INSTABOX_API_KEY", "PRIZED_API_KEY",
+                     "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
             env.pop(name, None)
         cls.proc = subprocess.Popen(
             [sys.executable, os.path.join(HUB_DIR, "hub.py")],
@@ -158,6 +159,9 @@ class HubHttpTest(unittest.TestCase):
         self.assertTrue(alpha["online"])
         self.assertEqual(alpha["ports"], [22, 8080])
         self.assertFalse(payload["instabox_configured"])
+        self.assertFalse(payload["prized_configured"])
+        self.assertEqual(payload["prized_boxes"], [])
+        self.assertIsNone(payload["prized_error"])
 
     def test_relay_send_and_inbox(self):
         auth = {"Authorization": "Bearer test-agent-token"}
@@ -270,6 +274,146 @@ class WatchdogLogicTest(unittest.TestCase):
         actions = self.hub.watchdog_once()
         self.assertEqual(actions, [("cooldown-wait", "m_1")])
         self.assertFalse(any(method == "POST" for method, _ in self.calls))
+
+
+class PrizedWatchdogLogicTest(unittest.TestCase):
+    """Логика Prized-watchdog с подменённым prized_request, без сети."""
+
+    def setUp(self):
+        self.hub = load_hub_module()
+        self.calls = []
+        self.boxes = []
+        os.environ["PRIZED_API_KEY"] = "test-key"
+
+        def fake_request(method, path, body=None, timeout=20):
+            self.calls.append((method, path))
+            if method == "GET" and path == "/boxes?live=1":
+                return {"boxes": self.boxes}
+            return {"ok": True}
+
+        self.hub.prized_request = fake_request
+
+    def tearDown(self):
+        os.environ.pop("PRIZED_API_KEY", None)
+        os.environ.pop("PRIZED_MODE", None)
+
+    def test_keep_alive_wakes_paused_box(self):
+        os.environ["PRIZED_MODE"] = "keep-alive"
+        self.boxes = [{"id": "box-1", "hostname": "nectarine",
+                       "observedState": "paused"}]
+        actions = self.hub.prized_watchdog_once()
+        self.assertEqual(actions, [("wake", "box-1")])
+        self.assertIn(("POST", "/boxes/box-1/wake"), self.calls)
+        # Кэш для панели обновился.
+        self.assertEqual(self.hub._prized_cache["boxes"], self.boxes)
+        self.assertIsNone(self.hub._prized_cache["error"])
+
+    def test_on_demand_leaves_paused_box(self):
+        os.environ["PRIZED_MODE"] = "on-demand"
+        self.boxes = [
+            {"id": "box-1", "hostname": "a", "observedState": "paused"},
+            {"id": "box-2", "hostname": "b", "observedState": "stopped"},
+        ]
+        self.assertEqual(self.hub.prized_watchdog_once(), [])
+        self.assertFalse(any(method == "POST" for method, _ in self.calls))
+
+    def test_running_and_transitional_untouched(self):
+        os.environ["PRIZED_MODE"] = "keep-alive"
+        self.boxes = [
+            {"id": "box-1", "hostname": "a", "observedState": "running"},
+            {"id": "box-2", "hostname": "b", "observedState": "waking"},
+            {"id": "box-3", "hostname": "c", "observedState": "deleting"},
+        ]
+        self.assertEqual(self.hub.prized_watchdog_once(), [])
+        self.assertFalse(any(method == "POST" for method, _ in self.calls))
+
+    def test_failed_box_no_crash(self):
+        os.environ["PRIZED_MODE"] = "keep-alive"
+        self.boxes = [{"id": "box-1", "hostname": "a", "observedState": "failed"}]
+        actions = self.hub.prized_watchdog_once()
+        self.assertEqual(actions, [("error-state", "box-1")])
+        self.assertFalse(any(method == "POST" for method, _ in self.calls))
+
+    def test_unknown_state_skipped(self):
+        os.environ["PRIZED_MODE"] = "keep-alive"
+        self.boxes = [{"id": "box-1", "hostname": "a", "observedState": "hibernating"}]
+        actions = self.hub.prized_watchdog_once()
+        self.assertEqual(actions, [("unknown-state", "box-1")])
+        self.assertFalse(any(method == "POST" for method, _ in self.calls))
+
+
+class PrizedApiServersTest(unittest.TestCase):
+    """HTTP-уровень с настроенным Prized: сервер в том же процессе, API замокано."""
+
+    def setUp(self):
+        self.hub = load_hub_module()
+        self.calls = []
+        self._saved_env = {name: os.environ.get(name) for name in
+                           ("PANEL_PASSWORD", "SESSION_SECRET", "PRIZED_API_KEY")}
+        os.environ["PANEL_PASSWORD"] = "test-password"
+        os.environ["SESSION_SECRET"] = "test-secret"
+        os.environ["PRIZED_API_KEY"] = "test-key"
+
+        def fake_request(method, path, body=None, timeout=20):
+            self.calls.append((method, path))
+            return {"ok": True}
+
+        self.hub.prized_request = fake_request
+        with self.hub._lock:
+            self.hub._prized_cache["boxes"] = [{
+                "id": "box-1", "hostname": "nectarine", "observedState": "paused",
+                "tier": "nano", "instanceType": "t3a.small", "region": "eu-central-1",
+                "diskGb": 40, "autoPauseMin": 30,
+                "vitals": {"cpu_pct": 1.5, "mem_pct": 27.0, "disk_pct": 28.0},
+            }]
+            self.hub._prized_cache["error"] = None
+
+        from http.server import ThreadingHTTPServer
+        import threading
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.hub.HubHandler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.cookie = "p2s_session=" + self.hub.make_session_cookie()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        for name, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    def request_json(self, method, path):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request(method, path, body=b"{}",
+                     headers={"Content-Type": "application/json",
+                              "Cookie": self.cookie})
+        response = conn.getresponse()
+        payload = json.loads(response.read().decode() or "{}")
+        conn.close()
+        return response.status, payload
+
+    def test_servers_shape_when_prized_configured(self):
+        status, payload = self.request_json("GET", "/api/servers")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["prized_configured"])
+        self.assertIsNone(payload["prized_error"])
+        self.assertEqual(len(payload["prized_boxes"]), 1)
+        self.assertEqual(payload["prized_boxes"][0]["hostname"], "nectarine")
+
+    def test_prized_wake_and_restart_routing(self):
+        status, payload = self.request_json(
+            "POST", "/api/servers/box-1/wake?provider=prized")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertIn(("POST", "/boxes/box-1/wake"), self.calls)
+
+        status, payload = self.request_json(
+            "POST", "/api/servers/box-1/restart?provider=prized")
+        self.assertEqual(status, 501)
+        self.assertIn("error", payload)
 
 
 class TelegramPureFunctionsTest(unittest.TestCase):

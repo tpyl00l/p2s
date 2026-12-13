@@ -3,7 +3,7 @@
 
 Роли:
 - панель администратора с авторизацией (GET /, POST /login, /logout);
-- watchdog: следит за машинами InstaBox и будит/поднимает их по API;
+- watchdog: следит за машинами InstaBox и боксами Prized, будит/поднимает их по API;
 - relay: серверы общаются peer-to-peer через хаб (heartbeat/send/inbox);
 - Telegram-хранилище: webhook бота (см. telegram_storage.py);
 - GET /health без авторизации — его дёргает Cloudflare Worker по cron,
@@ -33,6 +33,7 @@ except ImportError:  # запуск как модуль пакета
     from hub.telegram_storage import TelegramStorage, TelegramError
 
 INSTABOX_API = "https://api.instabox.sh"
+PRIZED_API = "https://api.prized.dev/api/v1"
 MAX_BODY = 1024 * 1024                 # 1 МБ на запрос
 MAX_QUEUE_PER_PEER = 200               # сообщений на одного получателя
 MESSAGE_TTL = 3600                     # сообщения живут 1 час
@@ -46,6 +47,7 @@ _lock = threading.Lock()
 _servers = {}          # name -> характеристики от агента + last_seen
 _queues = {}           # name -> [сообщения]
 _instabox_cache = {"machines": [], "updated_at": None, "error": None}
+_prized_cache = {"boxes": [], "updated_at": None, "error": None}
 _telegram = None       # ленивая инициализация
 
 
@@ -187,19 +189,115 @@ def watchdog_once(now=None):
     return actions
 
 
+# ---------------------------------------------------------------------------
+# Prized API
+# ---------------------------------------------------------------------------
+
+def prized_request(method, path, body=None, timeout=20):
+    """Запрос к Prized API. Ключ не логируется. Бросает RuntimeError при ошибке."""
+    key = env("PRIZED_API_KEY")
+    if not key:
+        raise RuntimeError("PRIZED_API_KEY не задан")
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {
+        "Authorization": "Bearer " + key,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    if method in ("POST", "PUT", "PATCH", "DELETE"):
+        headers["Idempotency-Key"] = str(uuid.uuid4())
+    request = urllib.request.Request(PRIZED_API + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+            return json.loads(raw.decode("utf-8")) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError("Prized {} {} HTTP {}: {}".format(method, path, exc.code, detail))
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        raise RuntimeError("Prized {} {} failed: {}".format(method, path, exc))
+
+
+def list_prized_boxes():
+    result = prized_request("GET", "/boxes?live=1")
+    boxes = result.get("boxes", []) if isinstance(result, dict) else []
+    with _lock:
+        _prized_cache["boxes"] = boxes
+        _prized_cache["updated_at"] = time.time()
+        _prized_cache["error"] = None
+    return boxes
+
+
+# Состояния Prized, при которых бокс уже работает, переходит между
+# состояниями или удаляется: watchdog их не трогает.
+_PRIZED_SKIP_STATES = (
+    "running", "starting", "resuming", "waking", "suspending", "pausing",
+    "stopping", "creating", "deleting", "deleted",
+)
+_PRIZED_ASLEEP_STATES = ("paused", "suspended", "stopped")
+
+
+def prized_watchdog_once(now=None):
+    """Один проход watchdog по Prized. Возвращает список выполненных действий.
+
+    keep-alive: будим заснувшие боксы (wake). on-demand: спящие не трогаем,
+    пробуждение только вручную из панели. Cooldown у Prized нет, но работающий
+    бокс сжигает баланс аккаунта, поэтому keep-alive — это расход денег.
+    """
+    actions = []
+    if not env("PRIZED_API_KEY"):
+        return actions
+    mode = env("PRIZED_MODE", "keep-alive").strip().lower()
+    if mode not in ("keep-alive", "on-demand"):
+        log("watchdog: неизвестный PRIZED_MODE={!r}, использую keep-alive".format(mode))
+        mode = "keep-alive"
+    boxes = list_prized_boxes()
+    for box in boxes:
+        if not isinstance(box, dict):
+            continue
+        box_id = box.get("id")
+        name = box.get("hostname") or box_id
+        state = str(box.get("observedState") or "").lower()
+        if not box_id or state in _PRIZED_SKIP_STATES:
+            continue
+        if state in ("error", "failed"):
+            log("watchdog: Prized {} в состоянии {}, вручную через дашборд Prized".format(name, state))
+            actions.append(("error-state", box_id))
+            continue
+        if state not in _PRIZED_ASLEEP_STATES:
+            log("watchdog: Prized {} в неизвестном состоянии {!r}, пропускаю".format(name, state))
+            actions.append(("unknown-state", box_id))
+            continue
+        if mode == "keep-alive":
+            prized_request("POST", "/boxes/{}/wake".format(
+                urllib.parse.quote(str(box_id), safe="")), {})
+            log("watchdog: Prized {} ({}) -> wake".format(name, state))
+            actions.append(("wake", box_id))
+    return actions
+
+
 def watchdog_loop():
     interval = 60
     try:
         interval = max(15, int(env("WATCHDOG_INTERVAL", "60")))
     except ValueError:
         pass
+    # Каждый провайдер в своём try/except: падение одного не блокирует другого,
+    # ошибка записывается в кэш именно этого провайдера для панели.
+    providers = (
+        ("InstaBox", "INSTABOX_API_KEY", watchdog_once, _instabox_cache),
+        ("Prized", "PRIZED_API_KEY", prized_watchdog_once, _prized_cache),
+    )
     while True:
-        try:
-            watchdog_once()
-        except Exception as exc:  # watchdog никогда не должен ронять хаб
-            with _lock:
-                _instabox_cache["error"] = str(exc)
-            log("watchdog error: {}".format(exc))
+        for label, key_name, run_once, cache in providers:
+            if not env(key_name):
+                continue
+            try:
+                run_once()
+            except Exception as exc:  # watchdog никогда не должен ронять хаб
+                with _lock:
+                    cache["error"] = str(exc)
+                log("watchdog {} error: {}".format(label, exc))
         time.sleep(interval)
 
 
@@ -279,8 +377,9 @@ def servers_snapshot():
             item["last_seen_ago"] = int(now - server["last_seen"])
             servers.append(item)
         cache = dict(_instabox_cache)
+        prized_cache = dict(_prized_cache)
     servers.sort(key=lambda s: s["name"].lower())
-    return servers, cache
+    return servers, cache, prized_cache
 
 
 def get_telegram():
@@ -330,9 +429,11 @@ function esc(s){{return String(s==null?'':s).replace(/[&<>"']/g,
 function fmtUptime(s){{if(s==null)return '—';s=Math.floor(s);
   const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);
   return (d?d+'д ':'')+(h?h+'ч ':'')+m+'м'}}
-async function act(id,verb){{const r=await fetch('/api/servers/'+encodeURIComponent(id)+'/'+verb,
+async function act(id,verb,provider){{const q=provider?'?provider='+encodeURIComponent(provider):'';
+  const r=await fetch('/api/servers/'+encodeURIComponent(id)+'/'+verb+q,
   {{method:'POST'}});const j=await r.json().catch(()=>({{}}));
   alert(r.ok?'Готово: '+verb:('Ошибка: '+(j.error||r.status)));load()}}
+function fmtPct(v){{return v==null?'—':Math.round(v)+'%'}} 
 async function logout(){{await fetch('/logout',{{method:'POST'}});location.reload()}}
 async function load(){{
   const r=await fetch('/api/servers');
@@ -361,6 +462,21 @@ async function load(){{
       esc(m.cooldownUntil||'—')+'</td><td>'+
       '<button onclick="act(\\''+esc(m.id)+'\\',\\'wake\\')">Разбудить</button> '+
       '<button class="secondary" onclick="act(\\''+esc(m.id)+'\\',\\'restart\\')">Перезапуск</button>'+
+      '</td></tr>'}}
+    h+='</table>'}}
+  h+='</div><div class="card"><h2>Боксы Prized</h2>';
+  if(!j.prized_configured)h+='<p class="muted">PRIZED_API_KEY не задан.</p>';
+  else if(j.prized_error)h+='<p class="bad">Ошибка Prized: '+esc(j.prized_error)+'</p>';
+  else if(!j.prized_boxes.length)h+='<p class="muted">Боксов нет или watchdog ещё не опросил API.</p>';
+  else{{h+='<table><tr><th>Имя</th><th>Состояние</th><th>Тариф / тип</th><th>Регион</th>'+
+    '<th>Диск</th><th>Авто-сон</th><th>CPU / RAM / диск</th><th></th></tr>';
+    for(const b of j.prized_boxes){{const v=b.vitals||{{}};
+      h+='<tr><td><b>'+esc(b.hostname||b.id)+'</b><br><code>'+esc(b.id)+'</code></td><td>'+
+      esc(b.observedState)+'</td><td>'+esc(b.tier)+' / '+esc(b.instanceType)+'</td><td>'+
+      esc(b.region)+'</td><td>'+esc(b.diskGb)+' GiB</td><td>'+
+      (b.autoPauseMin==null?'—':esc(b.autoPauseMin)+' мин')+'</td><td>'+
+      fmtPct(v.cpu_pct)+' / '+fmtPct(v.mem_pct)+' / '+fmtPct(v.disk_pct)+'</td><td>'+
+      '<button onclick="act(\\''+esc(b.id)+'\\',\\'wake\\',\\'prized\\')">Разбудить</button>'+
       '</td></tr>'}}
     h+='</table>'}}
   h+='</div>';
@@ -446,7 +562,7 @@ class HubHandler(BaseHTTPRequestHandler):
                 if not self._session_ok():
                     self._send(401, {"error": "нужна авторизация панели"})
                     return
-                servers, cache = servers_snapshot()
+                servers, cache, prized_cache = servers_snapshot()
                 self._send(200, {
                     "ok": True,
                     "hub_uptime": int(time.time() - STARTED_AT),
@@ -454,6 +570,9 @@ class HubHandler(BaseHTTPRequestHandler):
                     "instabox_configured": bool(env("INSTABOX_API_KEY")),
                     "instabox_machines": cache["machines"],
                     "instabox_error": cache["error"],
+                    "prized_configured": bool(env("PRIZED_API_KEY")),
+                    "prized_boxes": prized_cache["boxes"],
+                    "prized_error": prized_cache["error"],
                 })
             elif path == "/api/agent/messages":
                 if not self._agent_ok():
@@ -472,7 +591,8 @@ class HubHandler(BaseHTTPRequestHandler):
 
     # --- POST ------------------------------------------------------------
     def do_POST(self):
-        path = urllib.parse.urlparse(self.path).path
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
         try:
             if path == "/login":
                 form = urllib.parse.parse_qs(self._read_body().decode("utf-8", "replace"))
@@ -504,6 +624,32 @@ class HubHandler(BaseHTTPRequestHandler):
                 verb = parts[3] if len(parts) == 4 else ""
                 if not machine_id:
                     self._send(400, {"error": "нужен id машины"})
+                    return
+                # ?provider=prized — бокс Prized, без параметра — машина InstaBox.
+                provider = (urllib.parse.parse_qs(parsed.query).get("provider")
+                            or ["instabox"])[0].lower()
+                if provider not in ("instabox", "prized"):
+                    self._send(400, {"error": "неизвестный provider: {}".format(provider)})
+                    return
+                if provider == "prized":
+                    if verb == "restart":
+                        # У Prized нет restart; suspend+wake не имитируем.
+                        self._send(501, {"error": "перезапуск для Prized не поддерживается, "
+                                                  "доступно только пробуждение"})
+                        return
+                    if not env("PRIZED_API_KEY"):
+                        self._send(503, {"error": "Prized не настроен: задайте PRIZED_API_KEY"})
+                        return
+                    try:
+                        result = prized_request(
+                            "POST", "/boxes/{}/wake".format(
+                                urllib.parse.quote(machine_id, safe="")), {})
+                    except RuntimeError as exc:
+                        self._send(502, {"error": str(exc)})
+                        return
+                    log("panel: Prized {} -> wake".format(machine_id))
+                    self._send(200, {"ok": True, "action": verb,
+                                     "provider": provider, "result": result})
                     return
                 if not env("INSTABOX_API_KEY"):
                     self._send(503, {"error": "InstaBox не настроен: задайте INSTABOX_API_KEY"})
@@ -600,12 +746,17 @@ class HubHandler(BaseHTTPRequestHandler):
 
 def main():
     port = int(env("PORT", "10000"))
+    watched = []
     if env("INSTABOX_API_KEY"):
+        watched.append("InstaBox ({})".format(env("INSTABOX_MODE", "keep-alive")))
+    if env("PRIZED_API_KEY"):
+        watched.append("Prized ({})".format(env("PRIZED_MODE", "keep-alive")))
+    if watched:
         thread = threading.Thread(target=watchdog_loop, daemon=True, name="watchdog")
         thread.start()
-        log("watchdog запущен, режим {}".format(env("INSTABOX_MODE", "keep-alive")))
+        log("watchdog запущен, следит за: {}".format(", ".join(watched)))
     else:
-        log("INSTABOX_API_KEY не задан, watchdog выключен")
+        log("INSTABOX_API_KEY и PRIZED_API_KEY не заданы, watchdog выключен")
     if not env("PANEL_PASSWORD"):
         log("ВНИМАНИЕ: PANEL_PASSWORD не задан, вход в панель невозможен")
     if not env("AGENT_TOKEN"):

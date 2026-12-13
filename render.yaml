@@ -17,6 +17,10 @@ services:
         sync: false
       - key: INSTABOX_MODE
         value: keep-alive
+      - key: PRIZED_API_KEY
+        sync: false
+      - key: PRIZED_MODE
+        value: keep-alive
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_CHAT_ID
