@@ -10,6 +10,5 @@ compatibility_date = "2025-06-01"
 crons = ["*/10 * * * *"]
 
 [vars]
-# TODO: указать реальный URL хаба (без завершающего слэша),
-# например "https://p2s-hub.onrender.com".
-HUB_URL = "https://example.com"
+# URL хаба на Render (без завершающего слэша).
+HUB_URL = "https://p2s-hub.onrender.com"
