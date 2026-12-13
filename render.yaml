@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: p2s-hub
+    runtime: python
+    plan: free
+    buildCommand: echo no build
+    startCommand: python3 hub/hub.py
+    healthCheckPath: /health
+    envVars:
+      - key: PANEL_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: AGENT_TOKEN
+        sync: false
+      - key: INSTABOX_API_KEY
+        sync: false
+      - key: INSTABOX_MODE
+        value: keep-alive
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false

@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""p2s-hub: один лёгкий сервис на чистом stdlib.
+
+Роли:
+- панель администратора с авторизацией (GET /, POST /login, /logout);
+- watchdog: следит за машинами InstaBox и будит/поднимает их по API;
+- relay: серверы общаются peer-to-peer через хаб (heartbeat/send/inbox);
+- Telegram-хранилище: webhook бота (см. telegram_storage.py);
+- GET /health без авторизации — его дёргает Cloudflare Worker по cron,
+  чтобы бесплатный Render-сервис не засыпал.
+
+Состояние (реестр серверов и очереди сообщений) — в памяти и теряется
+при рестарте хаба. Секреты только из переменных окружения, в логи не пишутся.
+"""
+
+import hashlib
+import hmac
+import html
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    from telegram_storage import TelegramStorage, TelegramError
+except ImportError:  # запуск как модуль пакета
+    from hub.telegram_storage import TelegramStorage, TelegramError
+
+INSTABOX_API = "https://api.instabox.sh"
+MAX_BODY = 1024 * 1024                 # 1 МБ на запрос
+MAX_QUEUE_PER_PEER = 200               # сообщений на одного получателя
+MESSAGE_TTL = 3600                     # сообщения живут 1 час
+ONLINE_WINDOW = 90                     # heartbeat свежее 90 c = онлайн
+SESSION_TTL = 7 * 24 * 3600
+
+STARTED_AT = time.time()
+
+# --- общее состояние (в памяти) ---------------------------------------------
+_lock = threading.Lock()
+_servers = {}          # name -> характеристики от агента + last_seen
+_queues = {}           # name -> [сообщения]
+_instabox_cache = {"machines": [], "updated_at": None, "error": None}
+_telegram = None       # ленивая инициализация
+
+
+def log(message):
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print("[{}] {}".format(stamp, message), flush=True)
+
+
+def env(name, default=""):
+    return os.environ.get(name, default)
+
+
+# ---------------------------------------------------------------------------
+# Сессии панели
+# ---------------------------------------------------------------------------
+
+def _session_secret():
+    secret = env("SESSION_SECRET")
+    if secret:
+        return secret.encode("utf-8")
+    # Fallback: выводим из пароля панели, чтобы работало без отдельной настройки.
+    return hashlib.sha256(("p2s-session:" + env("PANEL_PASSWORD")).encode("utf-8")).digest()
+
+
+def make_session_cookie():
+    expires = str(int(time.time()) + SESSION_TTL)
+    signature = hmac.new(_session_secret(), expires.encode(), hashlib.sha256).hexdigest()
+    return "{}.{}".format(expires, signature)
+
+
+def check_session_cookie(value):
+    if not value or "." not in value or not env("PANEL_PASSWORD"):
+        return False
+    expires, _, signature = value.partition(".")
+    try:
+        if int(expires) < time.time():
+            return False
+    except ValueError:
+        return False
+    expected = hmac.new(_session_secret(), expires.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(signature, expected)
+
+
+# ---------------------------------------------------------------------------
+# InstaBox API
+# ---------------------------------------------------------------------------
+
+def instabox_request(method, path, body=None, timeout=20):
+    """Запрос к InstaBox API. Ключ не логируется. Бросает RuntimeError при ошибке."""
+    key = env("INSTABOX_API_KEY")
+    if not key:
+        raise RuntimeError("INSTABOX_API_KEY не задан")
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {
+        "Authorization": "Bearer " + key,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    if method in ("POST", "PUT", "PATCH", "DELETE"):
+        headers["Idempotency-Key"] = str(uuid.uuid4())
+    request = urllib.request.Request(INSTABOX_API + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+            return json.loads(raw.decode("utf-8")) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError("InstaBox {} {} HTTP {}: {}".format(method, path, exc.code, detail))
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        raise RuntimeError("InstaBox {} {} failed: {}".format(method, path, exc))
+
+
+def list_instabox_machines():
+    result = instabox_request("GET", "/v1/machines")
+    machines = result.get("machines", []) if isinstance(result, dict) else []
+    with _lock:
+        _instabox_cache["machines"] = machines
+        _instabox_cache["updated_at"] = time.time()
+        _instabox_cache["error"] = None
+    return machines
+
+
+def parse_iso_time(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def watchdog_once(now=None):
+    """Один проход watchdog. Возвращает список выполненных действий (для тестов/логов).
+
+    keep-alive: будим заснувшие сами (wake) и поднимаем остановленные вручную
+    (resume/start). on-demand: заснувшие сами не трогаем, поднимаем только
+    вручную остановленные. Cooldown не пробиваем — ждём.
+    """
+    actions = []
+    if not env("INSTABOX_API_KEY"):
+        return actions
+    mode = env("INSTABOX_MODE", "keep-alive").strip().lower()
+    if mode not in ("keep-alive", "on-demand"):
+        log("watchdog: неизвестный INSTABOX_MODE={!r}, использую keep-alive".format(mode))
+        mode = "keep-alive"
+    now = time.time() if now is None else now
+    machines = list_instabox_machines()
+    for machine in machines:
+        machine_id = machine.get("id")
+        name = machine.get("name") or machine_id
+        state = str(machine.get("state") or "").lower()
+        if not machine_id or state in ("running", "starting", "resuming", "creating"):
+            continue
+        cooldown_until = parse_iso_time(machine.get("cooldownUntil"))
+        if cooldown_until and cooldown_until > now:
+            wait = int(cooldown_until - now)
+            log("watchdog: {} в cooldown ещё {} c, ждём".format(name, wait))
+            actions.append(("cooldown-wait", machine_id))
+            continue
+        auto_paused = bool(machine.get("autoSuspendedAt"))
+        verb = None
+        if state in ("suspended", "paused"):
+            if auto_paused:
+                if mode == "keep-alive":
+                    verb = "wake"
+            else:
+                verb = "resume"
+        elif state == "stopped":
+            verb = "start"
+        elif state in ("error", "failed"):
+            log("watchdog: {} в состоянии {}, вручную через дашборд InstaBox".format(name, state))
+            actions.append(("error-state", machine_id))
+            continue
+        if verb:
+            instabox_request("POST", "/v1/machines/{}/{}".format(
+                urllib.parse.quote(str(machine_id), safe=""), verb), {})
+            log("watchdog: {} ({}) -> {}".format(name, state, verb))
+            actions.append((verb, machine_id))
+    return actions
+
+
+def watchdog_loop():
+    interval = 60
+    try:
+        interval = max(15, int(env("WATCHDOG_INTERVAL", "60")))
+    except ValueError:
+        pass
+    while True:
+        try:
+            watchdog_once()
+        except Exception as exc:  # watchdog никогда не должен ронять хаб
+            with _lock:
+                _instabox_cache["error"] = str(exc)
+            log("watchdog error: {}".format(exc))
+        time.sleep(interval)
+
+
+# ---------------------------------------------------------------------------
+# Реестр серверов и relay-очереди
+# ---------------------------------------------------------------------------
+
+def _prune_queue(queue, now):
+    queue[:] = [m for m in queue if m["expires_at"] > now]
+    if len(queue) > MAX_QUEUE_PER_PEER:
+        del queue[: len(queue) - MAX_QUEUE_PER_PEER]
+
+
+def register_heartbeat(data):
+    now = time.time()
+    name = str(data.get("name") or "").strip()
+    if not name:
+        raise ValueError("name обязателен")
+    with _lock:
+        _servers[name] = {
+            "name": name,
+            "hostname": data.get("hostname"),
+            "ips": data.get("ips") or [],
+            "ports": data.get("ports") or [],
+            "uptime": data.get("uptime"),
+            "load": data.get("load"),
+            "os": data.get("os"),
+            "lang": data.get("lang"),
+            "last_seen": now,
+        }
+        queue = _queues.setdefault(name, [])
+        _prune_queue(queue, now)
+        return len(queue)
+
+
+def queue_message(sender, recipient, payload):
+    """Кладёт сообщение получателю (или всем известным при to='*'). Возвращает число доставок."""
+    now = time.time()
+    message = {
+        "id": uuid.uuid4().hex,
+        "from": sender,
+        "to": recipient,
+        "payload": payload,
+        "ts": now,
+        "expires_at": now + MESSAGE_TTL,
+    }
+    with _lock:
+        if recipient == "*":
+            targets = [name for name in _servers if name != sender]
+        else:
+            targets = [recipient]
+        for target in targets:
+            queue = _queues.setdefault(target, [])
+            _prune_queue(queue, now)
+            queue.append(dict(message, to=target))
+            _prune_queue(queue, now)
+        return len(targets)
+
+
+def pop_messages(name):
+    now = time.time()
+    with _lock:
+        queue = _queues.get(name, [])
+        _prune_queue(queue, now)
+        messages = list(queue)
+        queue.clear()
+        return messages
+
+
+def servers_snapshot():
+    now = time.time()
+    with _lock:
+        servers = []
+        for server in _servers.values():
+            item = dict(server)
+            item["online"] = (now - server["last_seen"]) <= ONLINE_WINDOW
+            item["last_seen_ago"] = int(now - server["last_seen"])
+            servers.append(item)
+        cache = dict(_instabox_cache)
+    servers.sort(key=lambda s: s["name"].lower())
+    return servers, cache
+
+
+def get_telegram():
+    global _telegram
+    if _telegram is None:
+        _telegram = TelegramStorage()
+    return _telegram
+
+
+# ---------------------------------------------------------------------------
+# HTML панели (один файл, тёмная тема, русский UI)
+# ---------------------------------------------------------------------------
+
+_PAGE_CSS = """
+body{background:#0f1115;color:#e6e6e6;font-family:system-ui,sans-serif;margin:0;padding:24px}
+h1{font-size:22px} .card{background:#171a21;border:1px solid #262b36;border-radius:12px;
+padding:16px;margin:12px 0} .muted{color:#9aa3b2} .ok{color:#4ade80} .bad{color:#f87171}
+button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
+button.secondary{background:#262b36} input{background:#0f1115;color:#e6e6e6;
+border:1px solid #262b36;border-radius:8px;padding:10px;width:100%;box-sizing:border-box}
+table{width:100%;border-collapse:collapse} td,th{padding:6px 8px;text-align:left;
+border-bottom:1px solid #262b36;vertical-align:top} code{color:#93c5fd}
+"""
+
+LOGIN_PAGE = """<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>p2s — вход</title><style>{css}</style></head><body>
+<div class="card" style="max-width:360px;margin:10vh auto">
+<h1>🖥️ p2s панель</h1>
+{error}
+<form method="post" action="/login">
+<p><input type="password" name="password" placeholder="Пароль панели" autofocus></p>
+<p><button type="submit" style="width:100%">Войти</button></p>
+</form></div></body></html>"""
+
+DASHBOARD_PAGE = """<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>p2s — серверы</title><style>{css}</style></head><body>
+<h1>🖥️ p2s — серверы</h1>
+<p class="muted">Хаб работает <span id="hub-uptime">…</span>.
+<button class="secondary" onclick="load()">Обновить</button>
+<button class="secondary" onclick="logout()">Выйти</button></p>
+<div id="content">Загрузка…</div>
+<script>
+function esc(s){{return String(s==null?'':s).replace(/[&<>"']/g,
+  c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]))}}
+function fmtUptime(s){{if(s==null)return '—';s=Math.floor(s);
+  const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);
+  return (d?d+'д ':'')+(h?h+'ч ':'')+m+'м'}}
+async function act(id,verb){{const r=await fetch('/api/servers/'+encodeURIComponent(id)+'/'+verb,
+  {{method:'POST'}});const j=await r.json().catch(()=>({{}}));
+  alert(r.ok?'Готово: '+verb:('Ошибка: '+(j.error||r.status)));load()}}
+async function logout(){{await fetch('/logout',{{method:'POST'}});location.reload()}}
+async function load(){{
+  const r=await fetch('/api/servers');
+  if(!r.ok){{document.getElementById('content').textContent='Нет доступа, перезагрузите страницу.';return}}
+  const j=await r.json();
+  document.getElementById('hub-uptime').textContent=fmtUptime(j.hub_uptime);
+  let h='<div class="card"><h2>Серверы (агенты)</h2>';
+  if(!j.servers.length)h+='<p class="muted">Пока никто не прислал heartbeat.</p>';
+  else{{h+='<table><tr><th>Имя</th><th>Статус</th><th>Hostname</th><th>IP</th><th>Порты</th>'+
+    '<th>Аптайм</th><th>Load</th><th>ОС / агент</th><th>Видели</th></tr>';
+    for(const s of j.servers){{h+='<tr><td><b>'+esc(s.name)+'</b></td><td class="'+
+      (s.online?'ok':'bad')+'">'+(s.online?'онлайн':'офлайн')+'</td><td>'+esc(s.hostname)+
+      '</td><td><code>'+esc((s.ips||[]).join(', '))+'</code></td><td><code>'+
+      esc((s.ports||[]).join(', '))+'</code></td><td>'+fmtUptime(s.uptime)+'</td><td>'+
+      esc(Array.isArray(s.load)?s.load.join(' '):s.load)+'</td><td>'+esc(s.os)+' / '+
+      esc(s.lang)+'</td><td>'+s.last_seen_ago+' c назад</td></tr>'}}
+    h+='</table>'}}
+  h+='</div><div class="card"><h2>Машины InstaBox</h2>';
+  if(!j.instabox_configured)h+='<p class="muted">INSTABOX_API_KEY не задан.</p>';
+  else if(j.instabox_error)h+='<p class="bad">Ошибка InstaBox: '+esc(j.instabox_error)+'</p>';
+  else if(!j.instabox_machines.length)h+='<p class="muted">Машин нет или watchdog ещё не опросил API.</p>';
+  else{{h+='<table><tr><th>Имя</th><th>Состояние</th><th>CPU / RAM</th><th>Cooldown до</th><th></th></tr>';
+    for(const m of j.instabox_machines){{const spec=m.spec||{{}};
+      h+='<tr><td><b>'+esc(m.name||m.id)+'</b><br><code>'+esc(m.id)+'</code></td><td>'+
+      esc(m.state)+'</td><td>'+esc(spec.vcpus)+' / '+esc(spec.memMiB)+' MiB</td><td>'+
+      esc(m.cooldownUntil||'—')+'</td><td>'+
+      '<button onclick="act(\\''+esc(m.id)+'\\',\\'wake\\')">Разбудить</button> '+
+      '<button class="secondary" onclick="act(\\''+esc(m.id)+'\\',\\'restart\\')">Перезапуск</button>'+
+      '</td></tr>'}}
+    h+='</table>'}}
+  h+='</div>';
+  document.getElementById('content').innerHTML=h;
+}}
+load();setInterval(load,15000);
+</script></body></html>"""
+
+
+# ---------------------------------------------------------------------------
+# HTTP-обработчик
+# ---------------------------------------------------------------------------
+
+class HubHandler(BaseHTTPRequestHandler):
+    server_version = "p2s-hub/1.0"
+
+    def log_message(self, fmt, *args):  # тихий лог без query-строк с секретами
+        log("{} {} {}".format(self.command, urllib.parse.urlparse(self.path).path, fmt % args))
+
+    # --- помощники -------------------------------------------------------
+    def _send(self, code, body, content_type="application/json; charset=utf-8", headers=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        elif isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            raise ValueError("тело запроса больше 1 МБ")
+        return self.rfile.read(length) if length else b""
+
+    def _read_json(self):
+        raw = self._read_body()
+        if not raw:
+            return {}
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("ожидается JSON-объект")
+        return data
+
+    def _session_ok(self):
+        cookie = self.headers.get("Cookie") or ""
+        for part in cookie.split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == "p2s_session":
+                return check_session_cookie(value)
+        return False
+
+    def _agent_ok(self):
+        token = env("AGENT_TOKEN")
+        if not token:
+            return False
+        header = self.headers.get("Authorization") or ""
+        return hmac.compare_digest(header, "Bearer " + token)
+
+    # --- GET -------------------------------------------------------------
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            if path == "/health":
+                self._send(200, {"ok": True, "service": "p2s-hub",
+                                 "uptime": int(time.time() - STARTED_AT)})
+            elif path == "/":
+                if self._session_ok():
+                    self._send(200, DASHBOARD_PAGE.format(css=_PAGE_CSS),
+                               "text/html; charset=utf-8")
+                else:
+                    error = ""
+                    if not env("PANEL_PASSWORD"):
+                        error = '<p class="bad">PANEL_PASSWORD не задан на сервере.</p>'
+                    self._send(200, LOGIN_PAGE.format(css=_PAGE_CSS, error=error),
+                               "text/html; charset=utf-8")
+            elif path == "/api/servers":
+                if not self._session_ok():
+                    self._send(401, {"error": "нужна авторизация панели"})
+                    return
+                servers, cache = servers_snapshot()
+                self._send(200, {
+                    "ok": True,
+                    "hub_uptime": int(time.time() - STARTED_AT),
+                    "servers": servers,
+                    "instabox_configured": bool(env("INSTABOX_API_KEY")),
+                    "instabox_machines": cache["machines"],
+                    "instabox_error": cache["error"],
+                })
+            elif path == "/api/agent/messages":
+                if not self._agent_ok():
+                    self._send(401, {"error": "неверный AGENT_TOKEN"})
+                    return
+                name = (urllib.parse.parse_qs(parsed.query).get("name") or [""])[0]
+                if not name:
+                    self._send(400, {"error": "нужен параметр name"})
+                    return
+                self._send(200, {"ok": True, "messages": pop_messages(name)})
+            else:
+                self._send(404, {"error": "не найдено"})
+        except Exception as exc:
+            log("GET {} error: {}".format(path, exc))
+            self._send(500, {"error": "внутренняя ошибка"})
+
+    # --- POST ------------------------------------------------------------
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        try:
+            if path == "/login":
+                form = urllib.parse.parse_qs(self._read_body().decode("utf-8", "replace"))
+                password = (form.get("password") or [""])[0]
+                expected = env("PANEL_PASSWORD")
+                if not expected:
+                    self._send(503, {"error": "PANEL_PASSWORD не задан"})
+                elif hmac.compare_digest(password, expected):
+                    cookie = ("p2s_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}"
+                              .format(make_session_cookie(), SESSION_TTL))
+                    self._send(303, b"", "text/html; charset=utf-8",
+                               {"Location": "/", "Set-Cookie": cookie})
+                else:
+                    page = LOGIN_PAGE.format(
+                        css=_PAGE_CSS, error='<p class="bad">Неверный пароль.</p>')
+                    self._send(401, page, "text/html; charset=utf-8")
+            elif path == "/logout":
+                self._read_body()
+                self._send(200, {"ok": True}, headers={
+                    "Set-Cookie": "p2s_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"})
+            elif path.startswith("/api/servers/") and (
+                    path.endswith("/wake") or path.endswith("/restart")):
+                self._read_body()
+                if not self._session_ok():
+                    self._send(401, {"error": "нужна авторизация панели"})
+                    return
+                parts = path.strip("/").split("/")
+                machine_id = urllib.parse.unquote(parts[2]) if len(parts) == 4 else ""
+                verb = parts[3] if len(parts) == 4 else ""
+                if not machine_id:
+                    self._send(400, {"error": "нужен id машины"})
+                    return
+                if not env("INSTABOX_API_KEY"):
+                    self._send(503, {"error": "InstaBox не настроен: задайте INSTABOX_API_KEY"})
+                    return
+                try:
+                    if verb == "wake":
+                        # wake будит только заснувшую саму; для остальных watchdog
+                        # и панель используют resume/start — пробуем по состоянию.
+                        result = self._wake_machine(machine_id)
+                    else:
+                        result = instabox_request(
+                            "POST", "/v1/machines/{}/restart".format(
+                                urllib.parse.quote(machine_id, safe="")), {})
+                except RuntimeError as exc:
+                    self._send(502, {"error": str(exc)})
+                    return
+                log("panel: {} -> {}".format(machine_id, verb))
+                self._send(200, {"ok": True, "action": verb, "result": result})
+            elif path == "/api/agent/heartbeat":
+                if not self._agent_ok():
+                    self._send(401, {"error": "неверный AGENT_TOKEN"})
+                    return
+                data = self._read_json()
+                try:
+                    pending = register_heartbeat(data)
+                except ValueError as exc:
+                    self._send(400, {"error": str(exc)})
+                    return
+                self._send(200, {"ok": True, "pending": pending})
+            elif path == "/api/agent/send":
+                if not self._agent_ok():
+                    self._send(401, {"error": "неверный AGENT_TOKEN"})
+                    return
+                data = self._read_json()
+                sender = str(data.get("from") or "").strip()
+                recipient = str(data.get("to") or "").strip()
+                if not sender or not recipient or "payload" not in data:
+                    self._send(400, {"error": "нужны from, to и payload"})
+                    return
+                delivered = queue_message(sender, recipient, data["payload"])
+                self._send(200, {"ok": True, "delivered": delivered})
+            elif path == "/telegram/webhook":
+                secret = env("TELEGRAM_WEBHOOK_SECRET")
+                if secret and not hmac.compare_digest(
+                        self.headers.get("X-Telegram-Bot-Api-Secret-Token") or "", secret):
+                    self._send(401, {"error": "неверный webhook secret"})
+                    return
+                storage = get_telegram()
+                if not storage.configured:
+                    self._read_body()
+                    self._send(503, {"error": "Telegram не настроен"})
+                    return
+                update = self._read_json()
+                try:
+                    result = storage.handle_update(update)
+                except TelegramError as exc:
+                    log("telegram webhook error: {}".format(exc))
+                    self._send(200, {"ok": False, "error": str(exc)})
+                    return
+                self._send(200, result)
+            else:
+                self._read_body()
+                self._send(404, {"error": "не найдено"})
+        except ValueError as exc:
+            self._send(400, {"error": str(exc)})
+        except Exception as exc:
+            log("POST {} error: {}".format(path, exc))
+            self._send(500, {"error": "внутренняя ошибка"})
+
+    def _wake_machine(self, machine_id):
+        """Кнопка «Разбудить»: выбирает wake/resume/start по текущему состоянию."""
+        quoted = urllib.parse.quote(machine_id, safe="")
+        machine = {}
+        try:
+            result = instabox_request("GET", "/v1/machines/{}".format(quoted))
+            machine = result.get("machine", result) if isinstance(result, dict) else {}
+        except RuntimeError:
+            machine = {}
+        cooldown_until = parse_iso_time(machine.get("cooldownUntil"))
+        if cooldown_until and cooldown_until > time.time():
+            raise RuntimeError("машина в cooldown до {}, разбудить нельзя".format(
+                machine.get("cooldownUntil")))
+        state = str(machine.get("state") or "").lower()
+        if state in ("suspended", "paused"):
+            verb = "wake" if machine.get("autoSuspendedAt") else "resume"
+        elif state == "stopped":
+            verb = "start"
+        elif state == "running":
+            return {"state": "running", "note": "уже работает"}
+        else:
+            verb = "wake"
+        return instabox_request("POST", "/v1/machines/{}/{}".format(quoted, verb), {})
+
+
+def main():
+    port = int(env("PORT", "10000"))
+    if env("INSTABOX_API_KEY"):
+        thread = threading.Thread(target=watchdog_loop, daemon=True, name="watchdog")
+        thread.start()
+        log("watchdog запущен, режим {}".format(env("INSTABOX_MODE", "keep-alive")))
+    else:
+        log("INSTABOX_API_KEY не задан, watchdog выключен")
+    if not env("PANEL_PASSWORD"):
+        log("ВНИМАНИЕ: PANEL_PASSWORD не задан, вход в панель невозможен")
+    if not env("AGENT_TOKEN"):
+        log("ВНИМАНИЕ: AGENT_TOKEN не задан, агенты не смогут подключиться")
+    server = ThreadingHTTPServer(("0.0.0.0", port), HubHandler)
+    log("p2s-hub слушает порт {}".format(port))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

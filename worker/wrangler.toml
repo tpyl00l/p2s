@@ -1,0 +1,15 @@
+# Cloudflare Worker, который по расписанию пингует хаб, чтобы тот не засыпал.
+# Деплой (вручную, когда будете готовы): npx wrangler deploy
+
+name = "p2s-keeper"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+
+# Каждые 10 минут вызывать scheduled-обработчик из worker.js.
+[triggers]
+crons = ["*/10 * * * *"]
+
+[vars]
+# TODO: указать реальный URL хаба (без завершающего слэша),
+# например "https://p2s-hub.onrender.com".
+HUB_URL = "https://example.com"

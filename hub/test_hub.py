@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Тесты p2s-hub: только stdlib, без внешних API.
+
+Запуск из корня репозитория:  python3 -m unittest hub/test_hub.py -v
+или из папки hub:             python3 -m unittest test_hub -v
+"""
+
+import http.client
+import importlib.util
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import unittest
+import urllib.parse
+
+HUB_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HUB_DIR)
+
+import telegram_storage as tg  # noqa: E402
+
+
+def load_hub_module():
+    spec = importlib.util.spec_from_file_location("hub_under_test", os.path.join(HUB_DIR, "hub.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class HubHttpTest(unittest.TestCase):
+    """Поднимает настоящий hub.py подпроцессом на случайном порту."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.port = free_port()
+        env = dict(os.environ)
+        env.update({
+            "PORT": str(cls.port),
+            "PANEL_PASSWORD": "test-password",
+            "SESSION_SECRET": "test-secret",
+            "AGENT_TOKEN": "test-agent-token",
+        })
+        for name in ("INSTABOX_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+            env.pop(name, None)
+        cls.proc = subprocess.Popen(
+            [sys.executable, os.path.join(HUB_DIR, "hub.py")],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                status, _headers, _body = cls.request("GET", "/health")
+                if status == 200:
+                    return
+            except OSError:
+                pass
+            if cls.proc.poll() is not None:
+                raise RuntimeError("hub завершился при старте:\n" + cls.proc.stdout.read())
+            time.sleep(0.1)
+        raise RuntimeError("hub не поднялся за 15 секунд")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+
+    @classmethod
+    def request(cls, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", cls.port, timeout=10)
+        conn.request(method, path, body=body, headers=headers or {})
+        response = conn.getresponse()
+        raw = response.read()
+        result_headers = {k.lower(): v for k, v in response.getheaders()}
+        conn.close()
+        return response.status, result_headers, raw
+
+    @classmethod
+    def request_json(cls, method, path, payload=None, headers=None):
+        all_headers = {"Content-Type": "application/json"}
+        all_headers.update(headers or {})
+        body = json.dumps(payload).encode() if payload is not None else None
+        status, _headers, raw = cls.request(method, path, body=body, headers=all_headers)
+        return status, json.loads(raw.decode() or "{}")
+
+    def login_cookie(self):
+        body = urllib.parse.urlencode({"password": "test-password"})
+        status, headers, _raw = self.request(
+            "POST", "/login", body=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 303)
+        cookie = headers.get("set-cookie", "")
+        self.assertIn("p2s_session=", cookie)
+        return cookie.split(";")[0]
+
+    # --- тесты -----------------------------------------------------------
+    def test_health_no_auth(self):
+        status, payload = self.request_json("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+
+    def test_login_wrong_and_right(self):
+        body = urllib.parse.urlencode({"password": "wrong"})
+        status, _headers, raw = self.request(
+            "POST", "/login", body=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 401)
+        self.assertIn("Неверный пароль", raw.decode())
+
+        cookie = self.login_cookie()
+        status, _headers, raw = self.request("GET", "/", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        self.assertIn("серверы", raw.decode())
+
+    def test_servers_requires_session(self):
+        status, payload = self.request_json("GET", "/api/servers")
+        self.assertEqual(status, 401)
+        self.assertIn("error", payload)
+
+    def test_agent_auth_required(self):
+        status, _payload = self.request_json(
+            "POST", "/api/agent/heartbeat", {"name": "x"})
+        self.assertEqual(status, 401)
+        status, _payload = self.request_json(
+            "POST", "/api/agent/heartbeat", {"name": "x"},
+            headers={"Authorization": "Bearer wrong"})
+        self.assertEqual(status, 401)
+        status, _payload = self.request_json("GET", "/api/agent/messages?name=x")
+        self.assertEqual(status, 401)
+
+    def test_heartbeat_registers_server(self):
+        status, payload = self.request_json(
+            "POST", "/api/agent/heartbeat",
+            {"name": "alpha", "hostname": "alpha-host", "ips": ["10.0.0.2"],
+             "ports": [22, 8080], "uptime": 1234, "load": [0.1, 0.2, 0.3],
+             "os": "Linux", "lang": "python"},
+            headers={"Authorization": "Bearer test-agent-token"})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertIn("pending", payload)
+
+        cookie = self.login_cookie()
+        status, payload = self.request_json(
+            "GET", "/api/servers", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        names = [s["name"] for s in payload["servers"]]
+        self.assertIn("alpha", names)
+        alpha = [s for s in payload["servers"] if s["name"] == "alpha"][0]
+        self.assertTrue(alpha["online"])
+        self.assertEqual(alpha["ports"], [22, 8080])
+        self.assertFalse(payload["instabox_configured"])
+
+    def test_relay_send_and_inbox(self):
+        auth = {"Authorization": "Bearer test-agent-token"}
+        for name in ("alpha", "beta"):
+            status, _ = self.request_json(
+                "POST", "/api/agent/heartbeat", {"name": name}, headers=auth)
+            self.assertEqual(status, 200)
+
+        status, payload = self.request_json(
+            "POST", "/api/agent/send",
+            {"from": "alpha", "to": "beta", "payload": "привет, beta"},
+            headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["delivered"], 1)
+
+        status, payload = self.request_json(
+            "GET", "/api/agent/messages?name=beta", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(payload["messages"]), 1)
+        self.assertEqual(payload["messages"][0]["from"], "alpha")
+        self.assertEqual(payload["messages"][0]["payload"], "привет, beta")
+
+        # Очередь очистилась после чтения.
+        status, payload = self.request_json(
+            "GET", "/api/agent/messages?name=beta", headers=auth)
+        self.assertEqual(payload["messages"], [])
+
+    def test_relay_broadcast(self):
+        auth = {"Authorization": "Bearer test-agent-token"}
+        for name in ("alpha", "beta", "gamma"):
+            self.request_json("POST", "/api/agent/heartbeat", {"name": name}, headers=auth)
+        status, payload = self.request_json(
+            "POST", "/api/agent/send",
+            {"from": "alpha", "to": "*", "payload": "всем"},
+            headers=auth)
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(payload["delivered"], 2)
+        for name in ("beta", "gamma"):
+            _status, inbox = self.request_json(
+                "GET", "/api/agent/messages?name=" + name, headers=auth)
+            payloads = [m["payload"] for m in inbox["messages"]]
+            self.assertIn("всем", payloads)
+
+    def test_wake_not_configured(self):
+        cookie = self.login_cookie()
+        status, payload = self.request_json(
+            "POST", "/api/servers/m_test/wake", {}, headers={"Cookie": cookie})
+        self.assertEqual(status, 503)
+        self.assertIn("INSTABOX_API_KEY", payload["error"])
+
+    def test_telegram_webhook_not_configured(self):
+        status, payload = self.request_json("POST", "/telegram/webhook", {"message": {}})
+        self.assertEqual(status, 503)
+        self.assertIn("error", payload)
+
+
+class WatchdogLogicTest(unittest.TestCase):
+    """Логика watchdog с подменённым instabox_request, без сети."""
+
+    def setUp(self):
+        self.hub = load_hub_module()
+        self.calls = []
+        self.machines = []
+        os.environ["INSTABOX_API_KEY"] = "test-key"
+
+        def fake_request(method, path, body=None, timeout=20):
+            self.calls.append((method, path))
+            if method == "GET" and path == "/v1/machines":
+                return {"machines": self.machines}
+            return {"ok": True}
+
+        self.hub.instabox_request = fake_request
+
+    def tearDown(self):
+        os.environ.pop("INSTABOX_API_KEY", None)
+        os.environ.pop("INSTABOX_MODE", None)
+
+    def test_keep_alive_wakes_auto_paused(self):
+        os.environ["INSTABOX_MODE"] = "keep-alive"
+        self.machines = [{"id": "m_1", "name": "s", "state": "suspended",
+                          "autoSuspendedAt": "2026-12-13T00:00:00Z"}]
+        actions = self.hub.watchdog_once()
+        self.assertEqual(actions, [("wake", "m_1")])
+        self.assertIn(("POST", "/v1/machines/m_1/wake"), self.calls)
+
+    def test_on_demand_leaves_auto_paused(self):
+        os.environ["INSTABOX_MODE"] = "on-demand"
+        self.machines = [{"id": "m_1", "name": "s", "state": "suspended",
+                          "autoSuspendedAt": "2026-12-13T00:00:00Z"}]
+        self.assertEqual(self.hub.watchdog_once(), [])
+
+    def test_manual_pause_and_stop_are_raised(self):
+        os.environ["INSTABOX_MODE"] = "on-demand"
+        self.machines = [
+            {"id": "m_1", "name": "a", "state": "suspended"},
+            {"id": "m_2", "name": "b", "state": "stopped"},
+            {"id": "m_3", "name": "c", "state": "running"},
+        ]
+        actions = self.hub.watchdog_once()
+        self.assertEqual(actions, [("resume", "m_1"), ("start", "m_2")])
+
+    def test_cooldown_is_not_punched(self):
+        os.environ["INSTABOX_MODE"] = "keep-alive"
+        future = time.time() + 600
+        from datetime import datetime, timezone
+        cooldown = datetime.fromtimestamp(future, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.machines = [{"id": "m_1", "name": "s", "state": "suspended",
+                          "autoSuspendedAt": "2026-12-13T00:00:00Z",
+                          "cooldownUntil": cooldown}]
+        actions = self.hub.watchdog_once()
+        self.assertEqual(actions, [("cooldown-wait", "m_1")])
+        self.assertFalse(any(method == "POST" for method, _ in self.calls))
+
+
+class TelegramPureFunctionsTest(unittest.TestCase):
+    def test_normalize_path(self):
+        self.assertEqual(tg.normalize_path(""), "/")
+        self.assertEqual(tg.normalize_path("/"), "/")
+        self.assertEqual(tg.normalize_path("a/b/"), "/a/b")
+        self.assertEqual(tg.normalize_path("/a/./b/../c"), "/a/c")
+        self.assertEqual(tg.normalize_path("/../../etc"), "/etc")
+        self.assertEqual(tg.parent_path("/a/b"), "/a")
+        self.assertIsNone(tg.parent_path("/"))
+        self.assertEqual(tg.join_path("/a", "b.txt"), "/a/b.txt")
+        self.assertEqual(tg.join_path("/", "b.txt"), "/b.txt")
+
+    def test_message_link(self):
+        self.assertEqual(tg.message_link("-1001234567890", 42),
+                         "https://t.me/c/1234567890/42")
+        self.assertIsNone(tg.message_link("-12345", 42))
+        self.assertIsNone(tg.message_link(None, 42))
+        self.assertIsNone(tg.message_link("-100123", None))
+
+    def test_index_rendering(self):
+        state = tg.empty_state()
+        tg.ensure_folder(state, "/docs")
+        state["entries"]["/docs"]["message_id"] = 10
+        tg.add_file_entry(state, "/readme.txt", message_id=11, file_id="f1")
+        tg.add_file_entry(state, "/docs/a.txt", message_id=12, file_id="f2")
+
+        lines = tg.render_index_lines(state, "/", chat_id="-100999")
+        text = "\n".join(lines)
+        self.assertIn("https://t.me/c/999/10", text)   # папка ссылкой на свой индекс
+        self.assertIn("https://t.me/c/999/11", text)   # файл ссылкой на сообщение
+        self.assertIn("docs/", text)
+        self.assertIn(r"readme\.txt", text)  # точка экранирована для MarkdownV2
+        self.assertNotIn(r"a\.txt", text)                # чужие дети в корень не попадают
+
+        doc_lines = tg.render_index_lines(state, "/docs", chat_id="-100999")
+        self.assertIn(r"a\.txt", "\n".join(doc_lines))
+
+    def test_index_paging(self):
+        state = tg.empty_state()
+        for i in range(500):
+            tg.add_file_entry(state, "/file_{:04d}.txt".format(i), message_id=1000 + i)
+        pages = tg.render_index_pages(state, "/", chat_id="-100999")
+        self.assertGreater(len(pages), 1)
+        for page in pages:
+            self.assertLessEqual(len(page), tg.MAX_MESSAGE_LEN)
+        joined = "\n".join(pages)
+        self.assertIn(r"file\_0000", joined)
+        self.assertIn(r"file\_0499", joined)
+
+    def test_paginate_long_line(self):
+        pages = tg.paginate_lines(["x" * 5000, "short"], max_len=4096)
+        for page in pages:
+            self.assertLessEqual(len(page), 4096)
+
+    def test_chunk_math(self):
+        self.assertEqual(tg.chunk_ranges(0), [(0, 0)])
+        self.assertEqual(tg.chunk_ranges(10, chunk_size=4), [(0, 4), (4, 4), (8, 2)])
+        size = tg.CHUNK_SIZE * 2 + 5
+        ranges = tg.chunk_ranges(size)
+        self.assertEqual(len(ranges), 3)
+        self.assertTrue(all(length <= tg.CHUNK_SIZE for _o, length in ranges))
+        self.assertEqual(sum(length for _o, length in ranges), size)
+        parts = tg.split_bytes(b"abcdefghij", chunk_size=4)
+        self.assertEqual(parts, [b"abcd", b"efgh", b"ij"])
+        self.assertEqual(b"".join(parts), b"abcdefghij")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
