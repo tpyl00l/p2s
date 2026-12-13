@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nomoonlight — серверы и проекты</title>
+  <meta name="description" content="Публичная страница проекта nomoonlight: серверы, сервисы и проекты.">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="wrap">
+    <p class="badge"><span class="dot"></span> онлайн</p>
+    <h1>nomoonlight</h1>
+    <p class="lead">Публичная страница моего серверного проекта. Несколько серверов объединены одним хабом: он следит за ними, будит заснувшие и пересылает сообщения между ними.</p>
+
+    <section aria-labelledby="servers-title">
+      <h2 id="servers-title">Как это устроено</h2>
+      <div class="grid">
+        <article class="card">
+          <h3>Хаб</h3>
+          <p>Один лёгкий сервис объединяет серверы: сторож, ретранслятор сообщений и эта страница живут в нём.</p>
+          <p class="addr">nomoonlight.wwxx.uk</p>
+        </article>
+        <article class="card">
+          <h3>Серверы</h3>
+          <p>Машины у разных провайдеров с агентами на Bash, Python и JS. Управление и характеристики — в закрытой панели.</p>
+          <p class="addr"><a href="/panel">панель управления</a></p>
+        </article>
+      </div>
+    </section>
+
+    <footer>
+      <p>nomoonlight.wwxx.uk · <a href="/panel">вход для администратора</a></p>
+    </footer>
+  </main>
+</body>
+</html>

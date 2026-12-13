@@ -99,6 +99,7 @@ class HubHttpTest(unittest.TestCase):
             "POST", "/login", body=body,
             headers={"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(status, 303)
+        self.assertEqual(headers.get("location"), "/panel")
         cookie = headers.get("set-cookie", "")
         self.assertIn("p2s_session=", cookie)
         return cookie.split(";")[0]
@@ -118,9 +119,30 @@ class HubHttpTest(unittest.TestCase):
         self.assertIn("Неверный пароль", raw.decode())
 
         cookie = self.login_cookie()
-        status, _headers, raw = self.request("GET", "/", headers={"Cookie": cookie})
+        status, _headers, raw = self.request("GET", "/panel", headers={"Cookie": cookie})
         self.assertEqual(status, 200)
         self.assertIn("серверы", raw.decode())
+
+    def test_public_site_no_auth(self):
+        status, headers, raw = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers.get("content-type", ""))
+        page = raw.decode()
+        self.assertIn("nomoonlight", page)
+        self.assertIn("/panel", page)
+        self.assertNotIn("Пароль панели", page)
+        self.assertNotIn('type="password"', page)
+
+    def test_public_styles(self):
+        status, headers, raw = self.request("GET", "/styles.css")
+        self.assertEqual(status, 200)
+        self.assertIn("text/css", headers.get("content-type", ""))
+        self.assertIn("--bg", raw.decode())
+
+    def test_panel_without_session_shows_login(self):
+        status, _headers, raw = self.request("GET", "/panel")
+        self.assertEqual(status, 200)
+        self.assertIn("Пароль панели", raw.decode())
 
     def test_servers_requires_session(self):
         status, payload = self.request_json("GET", "/api/servers")

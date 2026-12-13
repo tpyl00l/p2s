@@ -2,7 +2,8 @@
 """p2s-hub: один лёгкий сервис на чистом stdlib.
 
 Роли:
-- панель администратора с авторизацией (GET /, POST /login, /logout);
+- публичный сайт проекта (GET /, /styles.css) и панель администратора
+  с авторизацией на том же домене (GET /panel, POST /login, /logout);
 - watchdog: следит за машинами InstaBox и боксами Prized, будит/поднимает их по API;
 - relay: серверы общаются peer-to-peer через хаб (heartbeat/send/inbox);
 - Telegram-хранилище: webhook бота (см. telegram_storage.py);
@@ -41,6 +42,35 @@ ONLINE_WINDOW = 90                     # heartbeat свежее 90 c = онла�
 SESSION_TTL = 7 * 24 * 3600
 
 STARTED_AT = time.time()
+
+# Публичный сайт лежит рядом с hub.py, а не в cwd: на Render рабочая папка —
+# корень репозитория, стартовая команда python3 hub/hub.py.
+PUBLIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public")
+# Только эти два файла отдаются наружу; никаких путей от пользователя.
+PUBLIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+}
+_PUBLIC_FALLBACK = {
+    "index.html": ("<!DOCTYPE html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+                   "<title>nomoonlight</title></head><body>"
+                   "<h1>nomoonlight</h1><p>Сайт временно недоступен. "
+                   "<a href=\"/panel\">Панель управления</a></p></body></html>"),
+    "styles.css": "body{font-family:system-ui,sans-serif}",
+}
+_public_cache = {}
+
+
+def public_file(name):
+    """Содержимое публичного файла (кэш в памяти) или запасная страница."""
+    if name not in _public_cache:
+        try:
+            with open(os.path.join(PUBLIC_DIR, name), "r", encoding="utf-8") as handle:
+                _public_cache[name] = handle.read()
+        except OSError as exc:
+            log("публичный файл {} не читается: {}".format(name, exc))
+            _public_cache[name] = _PUBLIC_FALLBACK.get(name, "")
+    return _public_cache[name]
 
 # --- общее состояние (в памяти) ---------------------------------------------
 _lock = threading.Lock()
@@ -434,7 +464,7 @@ async function act(id,verb,provider){{const q=provider?'?provider='+encodeURICom
   {{method:'POST'}});const j=await r.json().catch(()=>({{}}));
   alert(r.ok?'Готово: '+verb:('Ошибка: '+(j.error||r.status)));load()}}
 function fmtPct(v){{return v==null?'—':Math.round(v)+'%'}} 
-async function logout(){{await fetch('/logout',{{method:'POST'}});location.reload()}}
+async function logout(){{await fetch('/logout',{{method:'POST'}});location.href='/panel'}}
 async function load(){{
   const r=await fetch('/api/servers');
   if(!r.ok){{document.getElementById('content').textContent='Нет доступа, перезагрузите страницу.';return}}
@@ -548,7 +578,11 @@ class HubHandler(BaseHTTPRequestHandler):
             if path == "/health":
                 self._send(200, {"ok": True, "service": "p2s-hub",
                                  "uptime": int(time.time() - STARTED_AT)})
-            elif path == "/":
+            elif path in PUBLIC_FILES:
+                filename, content_type = PUBLIC_FILES[path]
+                self._send(200, public_file(filename), content_type,
+                           {"Cache-Control": "public, max-age=300"})
+            elif path == "/panel":
                 if self._session_ok():
                     self._send(200, DASHBOARD_PAGE.format(css=_PAGE_CSS),
                                "text/html; charset=utf-8")
@@ -604,7 +638,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     cookie = ("p2s_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}"
                               .format(make_session_cookie(), SESSION_TTL))
                     self._send(303, b"", "text/html; charset=utf-8",
-                               {"Location": "/", "Set-Cookie": cookie})
+                               {"Location": "/panel", "Set-Cookie": cookie})
                 else:
                     page = LOGIN_PAGE.format(
                         css=_PAGE_CSS, error='<p class="bad">Неверный пароль.</p>')
