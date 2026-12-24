@@ -37,8 +37,10 @@ import base64
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
+import socket
 import struct
 import threading
 import time
@@ -54,8 +56,28 @@ MAX_ROOMS = 200
 MAX_CONNECTIONS = 256
 MAX_EVENTS_PER_ROOM = 500         # история мира для поздно вошедших
 ROOM_IDLE_TTL = 4 * 3600          # комната без активности дольше — закрывается
-CONNECTION_IDLE_TIMEOUT = 600     # секунд без единого фрейма — отключение
 MAX_MALFORMED = 20                # битых сообщений подряд до отключения
+
+
+def _env_seconds(name, default):
+    try:
+        value = float(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# Обнаружение мёртвого пира: сокет читается с коротким таймаутом, при тишине
+# сервер шлёт WebSocket ping (браузер сам отвечает pong), а соединение без
+# единого фрейма дольше SILENCE_TIMEOUT закрывается — иначе полуоткрытое
+# соединение за прокси/NAT висело бы до TCP-таймаутов, и комната не узнавала
+# бы об уходе игрока и не меняла хоста. Честный клиент шлёт state ~10/сек
+# или {t:'ping'} каждые 20 секунд, поэтому под закрытие не попадает.
+# Значения можно переопределить окружением (тесты ставят короткие).
+SOCKET_RECV_TIMEOUT = _env_seconds("SCHOOL_WS_RECV_TIMEOUT", 25.0)
+PING_INTERVAL = _env_seconds("SCHOOL_WS_PING_INTERVAL", 25.0)
+SILENCE_TIMEOUT = _env_seconds("SCHOOL_WS_SILENCE_TIMEOUT", 80.0)
+CONNECTION_IDLE_TIMEOUT = SILENCE_TIMEOUT  # совместимость со старым именем
 
 # Без похожих символов: нет I, L, O, 0, 1 — код диктуют голосом.
 CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
@@ -110,52 +132,92 @@ def encode_frame(payload, opcode=0x1):
 
 
 class FrameReader:
-    """Читает клиентские фреймы из buffered reader сокета.
+    """Читает клиентские фреймы из сокета/buffered reader.
 
     Собирает фрагментированные сообщения, отвечает на ping, следит за
     обязательной маской клиента и лимитом размера. read_message() возвращает
     (opcode, payload_bytes) для завершённого текстового/бинарного сообщения
     или None при закрытии соединения клиентом.
+
+    Чтение возобновляемое: если сокет дал таймаут посреди фрейма или между
+    фрагментами, исключение socket.timeout пробрасывается наружу, а
+    следующий вызов read_message() продолжает ровно с того же места —
+    частично принятые байты и фрагменты не теряются. on_activity (если
+    задан) вызывается на каждый принятый кусок данных, включая pong:
+    это признак жизни пира для обнаружения мёртвых соединений.
     """
 
-    def __init__(self, rfile, send_raw):
-        self._rfile = rfile
+    def __init__(self, source, send_raw, on_activity=None,
+                 initial_buffer=b""):
+        # source: сокет (recv), файл (read) или callable(size)->bytes.
+        # НЕ socket.makefile: после таймаута он непригоден для чтения
+        # ("cannot read from timed out object"). Байты, уже буферизованные
+        # HTTP-обработчиком после заголовков, передаются initial_buffer
+        # (см. drain_buffered), дальше читается сырой сокет.
+        if callable(source):
+            self._recv = source
+        elif hasattr(source, "recv"):
+            self._recv = source.recv
+        elif hasattr(source, "read1"):
+            self._recv = source.read1
+        else:
+            self._recv = source.read
         self._send_raw = send_raw  # callable(bytes), потокобезопасный
+        self._on_activity = on_activity
+        self._buffer = bytearray(initial_buffer)
+        self._fragments = []
+        self._fragment_opcode = None
+        self._fragment_total = 0
 
-    def _read_exact(self, count):
-        chunks = []
-        remaining = count
-        while remaining > 0:
-            chunk = self._rfile.read(remaining)
+    def _fill(self, count):
+        """Добрать в буфер минимум count байт, ничего не потребляя.
+
+        Таймаут сокета пробрасывается наружу, уже принятые байты остаются
+        в буфере — следующий вызов продолжит с того же места.
+        """
+        while len(self._buffer) < count:
+            chunk = self._recv(max(4096, count - len(self._buffer)))
             if not chunk:
                 raise EOFError("клиент закрыл соединение")
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        return b"".join(chunks)
+            self._buffer.extend(chunk)
+            if self._on_activity is not None:
+                self._on_activity()
+
+    def _read_frame(self):
+        """Один целый фрейм: (fin, opcode, payload). Потребляет буфер только
+        когда фрейм пришёл целиком, поэтому таймаут посреди фрейма безопасен."""
+        self._fill(2)
+        first, second = self._buffer[0], self._buffer[1]
+        fin = bool(first & 0x80)
+        opcode = first & 0x0F
+        masked = bool(second & 0x80)
+        length = second & 0x7F
+        header = 2
+        if length == 126:
+            self._fill(4)
+            (length,) = struct.unpack("!H", self._buffer[2:4])
+            header = 4
+        elif length == 127:
+            self._fill(10)
+            (length,) = struct.unpack("!Q", self._buffer[2:10])
+            header = 10
+        if not masked:
+            raise WsProtocolError("клиентский фрейм без маски")
+        if length > MAX_MESSAGE_BYTES:
+            raise WsProtocolError("сообщение слишком большое", code=1009)
+        total = header + 4 + length
+        self._fill(total)
+        mask = self._buffer[header:header + 4]
+        payload = bytearray(self._buffer[header + 4:total])
+        del self._buffer[:total]
+        for i in range(length):
+            payload[i] ^= mask[i % 4]
+        return fin, opcode, bytes(payload)
 
     def read_message(self):
-        fragments = []
-        fragment_opcode = None
-        total = 0
         while True:
-            first, second = self._read_exact(2)
-            fin = bool(first & 0x80)
-            opcode = first & 0x0F
-            masked = bool(second & 0x80)
-            length = second & 0x7F
-            if length == 126:
-                (length,) = struct.unpack("!H", self._read_exact(2))
-            elif length == 127:
-                (length,) = struct.unpack("!Q", self._read_exact(8))
-            if not masked:
-                raise WsProtocolError("клиентский фрейм без маски")
-            mask = self._read_exact(4)
-            if length > MAX_MESSAGE_BYTES:
-                raise WsProtocolError("сообщение слишком большое", code=1009)
-            payload = bytearray(self._read_exact(length)) if length else bytearray()
-            for i in range(length):
-                payload[i] ^= mask[i % 4]
-            payload = bytes(payload)
+            fin, opcode, payload = self._read_frame()
+            length = len(payload)
 
             if opcode >= 0x8:  # управляющие фреймы не фрагментируются
                 if not fin or length > 125:
@@ -168,28 +230,33 @@ class FrameReader:
                     return None
                 if opcode == 0x9:  # ping -> pong с тем же payload
                     self._send_raw(encode_frame(payload, opcode=0xA))
-                elif opcode == 0xA:  # pong — просто признак жизни
+                elif opcode == 0xA:  # pong — признак жизни (on_activity уже был)
                     pass
                 else:
                     raise WsProtocolError("неизвестный управляющий opcode")
                 continue
 
             if opcode == 0x0:  # продолжение фрагментированного сообщения
-                if fragment_opcode is None:
+                if self._fragment_opcode is None:
                     raise WsProtocolError("continuation без начала сообщения")
             elif opcode in (0x1, 0x2):
-                if fragment_opcode is not None:
+                if self._fragment_opcode is not None:
                     raise WsProtocolError("новое сообщение до конца фрагментов")
-                fragment_opcode = opcode
+                self._fragment_opcode = opcode
             else:
                 raise WsProtocolError("неизвестный opcode")
 
-            total += length
-            if total > MAX_MESSAGE_BYTES:
+            self._fragment_total += length
+            if self._fragment_total > MAX_MESSAGE_BYTES:
                 raise WsProtocolError("сообщение слишком большое", code=1009)
-            fragments.append(payload)
+            self._fragments.append(payload)
             if fin:
-                return fragment_opcode, b"".join(fragments)
+                opcode = self._fragment_opcode
+                message = b"".join(self._fragments)
+                self._fragments = []
+                self._fragment_opcode = None
+                self._fragment_total = 0
+                return opcode, message
 
 
 # ---------------------------------------------------------------------------
@@ -606,6 +673,116 @@ class SchoolGame:
             conn.send_json({"t": "pong"})
         except Exception:
             pass
+
+
+def drain_buffered(rfile, sock):
+    """Забрать байты, уже буферизованные buffered reader'ом HTTP-обработчика
+    (клиент мог прислать первый WebSocket-фрейм в одном пакете с апгрейдом).
+
+    Дальше читать надо сырой сокет: makefile-объект после таймаута сокета
+    читать больше нельзя. Сокет на мгновение делается неблокирующим, чтобы
+    peek не ждал данных, которых в буфере нет.
+    """
+    try:
+        sock.setblocking(False)
+        try:
+            peeked = rfile.peek(65536)
+            return rfile.read(len(peeked)) if peeked else b""
+        finally:
+            sock.setblocking(True)
+    except (OSError, ValueError):
+        return b""
+
+
+def serve_connection(game, conn, source, send_raw, set_timeout=None,
+                     initial_buffer=b"",
+                     recv_timeout=SOCKET_RECV_TIMEOUT,
+                     ping_interval=PING_INTERVAL,
+                     silence_timeout=SILENCE_TIMEOUT,
+                     clock=time.monotonic):
+    """Транспортный цикл одного соединения: чтение, ping, мёртвый пир.
+
+    source — сокет или buffered reader обработчика; send_raw(bytes) —
+    потокобезопасная отправка сырого фрейма (очередь писателя в hub.py);
+    set_timeout(seconds) — необязательный колбэк установки таймаута сокета,
+    чтобы просыпаться точно к сроку ping/тишины, а не только по recv_timeout.
+
+    Возвращает причину закрытия: 'close' (клиент прислал close), 'eof'
+    (сокет закрылся/оборвался), 'protocol', 'silence' (мёртвый пир: ни
+    одного фрейма дольше silence_timeout, несмотря на ping'и) или
+    'malformed' (игра попросила закрыть). В любом случае соединение
+    снимается с игры (leave + миграция хоста) ровно один раз здесь;
+    повторный disconnect у вызывающего безвреден.
+    """
+    last_activity = [clock()]
+    last_ping = [0.0]
+
+    def on_activity():
+        last_activity[0] = clock()
+
+    reader = FrameReader(source, send_raw, on_activity=on_activity,
+                         initial_buffer=initial_buffer)
+    reason = "eof"
+    try:
+        while True:
+            if set_timeout is not None:
+                now = clock()
+                deadline = min(last_activity[0] + silence_timeout,
+                               last_activity[0] + ping_interval
+                               if last_ping[0] <= last_activity[0]
+                               else last_ping[0] + ping_interval)
+                set_timeout(max(0.05, min(recv_timeout, deadline - now)))
+            try:
+                message = reader.read_message()
+            except (socket.timeout, TimeoutError):
+                now = clock()
+                if now - last_activity[0] >= silence_timeout:
+                    reason = "silence"
+                    try:
+                        send_raw(encode_frame(struct.pack("!H", 1001),
+                                              opcode=0x8))
+                    except OSError:
+                        pass
+                    break
+                if now - last_activity[0] >= ping_interval \
+                        and now - last_ping[0] >= ping_interval:
+                    last_ping[0] = now
+                    try:
+                        send_raw(encode_frame(b"school", opcode=0x9))
+                    except OSError:
+                        break
+                continue
+            except WsProtocolError as exc:
+                reason = "protocol"
+                try:
+                    send_raw(encode_frame(struct.pack("!H", exc.code),
+                                          opcode=0x8))
+                except OSError:
+                    pass
+                break
+            except (EOFError, OSError):
+                reason = "eof"
+                break
+            if message is None:  # клиент прислал close
+                reason = "close"
+                break
+            opcode, payload = message
+            if opcode != 0x1:
+                conn.error("нужны только текстовые JSON-сообщения")
+                continue
+            try:
+                text = payload.decode("utf-8")
+            except UnicodeDecodeError:
+                if not game.handle_text(conn, ""):
+                    reason = "malformed"
+                    break
+                continue
+            if not game.handle_text(conn, text):
+                reason = "malformed"
+                break
+    finally:
+        game.disconnect(conn)
+    return reason
 
 
 GAME = SchoolGame()

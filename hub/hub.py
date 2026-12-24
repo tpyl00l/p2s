@@ -22,7 +22,6 @@ import html
 import json
 import os
 import queue
-import struct
 import threading
 import time
 import urllib.error
@@ -625,6 +624,12 @@ class HubHandler(BaseHTTPRequestHandler):
                     self.wfile.write(data)
                     self.wfile.flush()
                 except OSError:
+                    # Писать некому — будим читателя, чтобы соединение
+                    # снялось с игры (leave/миграция хоста), а не висело.
+                    try:
+                        self.connection.shutdown(2)
+                    except OSError:
+                        pass
                     return
 
         conn = school_ws.Connection(send_json)
@@ -632,7 +637,7 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send(503, {"error": "сервер игры переполнен"})
             return
         try:
-            self.connection.settimeout(school_ws.CONNECTION_IDLE_TIMEOUT)
+            self.connection.settimeout(school_ws.SOCKET_RECV_TIMEOUT)
             handshake = (
                 "HTTP/1.1 101 Switching Protocols\r\n"
                 "Upgrade: websocket\r\n"
@@ -641,36 +646,28 @@ class HubHandler(BaseHTTPRequestHandler):
             ).format(school_ws.accept_key(key))
             self.wfile.write(handshake.encode("ascii"))
             self.wfile.flush()
+            # Байты после заголовков апгрейда могли уже осесть в буфере
+            # rfile; забираем их и дальше читаем сырой сокет (makefile
+            # после таймаута читать нельзя — см. school_ws.drain_buffered).
+            leftover = school_ws.drain_buffered(self.rfile, self.connection)
+            self.connection.settimeout(school_ws.SOCKET_RECV_TIMEOUT)
             threading.Thread(target=writer, daemon=True,
                              name="school-ws-writer").start()
             log("school-ws: подключение {}".format(self.client_address[0]))
-            reader = school_ws.FrameReader(self.rfile, send_raw)
-            while True:
+            # Чтение, WebSocket ping при тишине и закрытие мёртвого пира
+            # (полуоткрытое соединение за прокси) — в school_ws; цикл сам
+            # снимает игрока с комнаты при любом исходе.
+            reason = school_ws.serve_connection(
+                school_ws.GAME, conn, self.connection, send_raw,
+                set_timeout=self.connection.settimeout,
+                initial_buffer=leftover)
+            if reason == "silence":
+                log("school-ws: {} молчал дольше {}с, отключён".format(
+                    self.client_address[0], int(school_ws.SILENCE_TIMEOUT)))
                 try:
-                    message = reader.read_message()
-                except school_ws.WsProtocolError as exc:
-                    try:
-                        send_raw(school_ws.encode_frame(
-                            struct.pack("!H", exc.code), opcode=0x8))
-                    except OSError:
-                        pass
-                    break
-                except (EOFError, OSError):
-                    break
-                if message is None:  # клиент прислал close
-                    break
-                opcode, payload = message
-                if opcode != 0x1:
-                    conn.error("нужны только текстовые JSON-сообщения")
-                    continue
-                try:
-                    text = payload.decode("utf-8")
-                except UnicodeDecodeError:
-                    if not school_ws.GAME.handle_text(conn, ""):
-                        break
-                    continue
-                if not school_ws.GAME.handle_text(conn, text):
-                    break
+                    self.connection.shutdown(2)
+                except OSError:
+                    pass
         finally:
             school_ws.GAME.disconnect(conn)
             writer_stop.set()

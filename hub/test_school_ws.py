@@ -332,6 +332,30 @@ class FrameReaderTest(unittest.TestCase):
         with self.assertRaises(school_ws.WsProtocolError):
             reader.read_message()
 
+    def test_timeout_mid_frame_is_resumable_and_pong_is_activity(self):
+        activity = []
+        frame = masked_frame(b'{"t":"ping"}')
+        chunks = [masked_frame(b"", opcode=0xA), frame[:3], "timeout",
+                  frame[3:6], "timeout", frame[6:]]
+
+        def source(_size):
+            item = chunks.pop(0)
+            if item == "timeout":
+                raise socket.timeout("тишина")
+            return item
+
+        reader = school_ws.FrameReader(
+            source, lambda b: None,
+            on_activity=lambda: activity.append(1))
+        with self.assertRaises(socket.timeout):
+            reader.read_message()
+        with self.assertRaises(socket.timeout):
+            reader.read_message()
+        opcode, payload = reader.read_message()
+        self.assertEqual((opcode, payload), (0x1, b'{"t":"ping"}'))
+        # pong и каждый кусок фрейма — признаки жизни.
+        self.assertGreaterEqual(len(activity), 3)
+
     def test_oversized_frame_rejected(self):
         header = struct.pack("!BBQ", 0x81, 0x80 | 127,
                              school_ws.MAX_MESSAGE_BYTES + 1)
@@ -340,6 +364,92 @@ class FrameReaderTest(unittest.TestCase):
         with self.assertRaises(school_ws.WsProtocolError) as ctx:
             reader.read_message()
         self.assertEqual(ctx.exception.code, 1009)
+
+
+class DrainBufferedTest(unittest.TestCase):
+    def test_leftover_after_headers_and_raw_socket_continues(self):
+        server, client = socket.socketpair()
+        try:
+            client.sendall(b"GET /school-ws HTTP/1.1\r\n\r\nPIPE")
+            rfile = server.makefile("rb")
+            self.assertEqual(rfile.readline(), b"GET /school-ws HTTP/1.1\r\n")
+            self.assertEqual(rfile.readline(), b"\r\n")
+            self.assertEqual(school_ws.drain_buffered(rfile, server), b"PIPE")
+            client.sendall(b"NEXT")
+            server.settimeout(2)
+            self.assertEqual(server.recv(4096), b"NEXT")
+        finally:
+            server.close()
+            client.close()
+
+    def test_no_leftover(self):
+        server, client = socket.socketpair()
+        try:
+            client.sendall(b"GET / HTTP/1.1\r\n\r\n")
+            rfile = server.makefile("rb")
+            rfile.readline()
+            rfile.readline()
+            self.assertEqual(school_ws.drain_buffered(rfile, server), b"")
+        finally:
+            server.close()
+            client.close()
+
+
+class ServeConnectionTest(unittest.TestCase):
+    """Мёртвый пир: ping при тишине, закрытие по silence, миграция хоста."""
+
+    def setUp(self):
+        self.clock = FakeClock()
+        self.game = school_ws.SchoolGame(clock=self.clock)
+
+    def _serve(self, client, script, step=0.3):
+        sent_raw = []
+        items = list(script)
+
+        def source(_size):
+            if items:
+                item = items.pop(0)
+                if item != "timeout":
+                    return item
+            self.clock.now += step
+            raise socket.timeout("тишина")
+
+        reason = school_ws.serve_connection(
+            self.game, client.conn, source, sent_raw.append,
+            recv_timeout=step, ping_interval=0.5, silence_timeout=1.2,
+            clock=lambda: self.clock.now)
+        return reason, sent_raw
+
+    def test_silent_host_disconnected_and_host_migrates(self):
+        host, joined = make_room(self.game)
+        guest = FakeClient(self.game)
+        guest.send({"t": "join", "code": joined["code"], "name": "Маша"})
+        guest_id = guest.last("joined")["selfId"]
+        guest.clear()
+
+        # Хост замолчал навсегда (полуоткрытое соединение): сервер шлёт
+        # WS ping, не получает pong и закрывает по тишине.
+        reason, sent_raw = self._serve(host, ["timeout"] * 20)
+        self.assertEqual(reason, "silence")
+        opcodes = [frame[0] & 0x0F for frame in sent_raw]
+        self.assertIn(0x9, opcodes)          # были ping'и
+        self.assertEqual(opcodes[-1], 0x8)   # и финальный close
+        self.assertEqual(guest.last("leave")["id"], joined["selfId"])
+        self.assertEqual(guest.last("host")["hostId"], guest_id)
+
+    def test_active_client_is_not_closed(self):
+        host, _joined = make_room(self.game)
+        ping_json = masked_frame(b'{"t":"ping"}')
+        # Сообщения каждые 0.4с при silence=1.2: закрывать нельзя.
+        script = []
+        for _ in range(6):
+            script.extend(["timeout", ping_json])
+        script.append(masked_frame(b"", opcode=0x8))
+        reason, sent_raw = self._serve(host, script, step=0.4)
+        self.assertEqual(reason, "close")
+        opcodes = [frame[0] & 0x0F for frame in sent_raw]
+        self.assertNotIn(0x9, opcodes)  # ping не понадобился: клиент активен
+        self.assertEqual(len(host.of_type("pong")), 6)
 
 
 def free_port():
@@ -371,15 +481,18 @@ class WsClient:
         assert b"101" in head.split(b"\r\n")[0], head
         assert school_ws.accept_key(key).encode() in head
 
-    def send_json(self, message):
-        payload = json.dumps(message).encode("utf-8")
+    def send_frame(self, payload, opcode=0x1):
         mask = os.urandom(4)
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         if len(payload) < 126:
-            header = struct.pack("!BB", 0x81, 0x80 | len(payload))
+            header = struct.pack("!BB", 0x80 | opcode, 0x80 | len(payload))
         else:
-            header = struct.pack("!BBH", 0x81, 0x80 | 126, len(payload))
+            header = struct.pack("!BBH", 0x80 | opcode,
+                                 0x80 | 126, len(payload))
         self.sock.sendall(header + mask + masked)
+
+    def send_json(self, message):
+        self.send_frame(json.dumps(message).encode("utf-8"))
 
     def _read(self, count):
         while len(self.buffer) < count:
@@ -402,6 +515,9 @@ class WsClient:
             payload = self._read(length) if length else b""
             if opcode == 0x1:
                 return json.loads(payload.decode("utf-8"))
+            if opcode == 0x9:  # серверный ping — отвечаем pong, как браузер
+                self.send_frame(payload, opcode=0xA)
+                continue
             if opcode == 0x8:
                 raise RuntimeError("сервер закрыл WebSocket")
 
@@ -423,7 +539,11 @@ class HubSchoolWsIntegrationTest(unittest.TestCase):
         env = dict(os.environ)
         env.update({"PORT": str(cls.port), "PANEL_PASSWORD": "test-password",
                     "SESSION_SECRET": "test-secret",
-                    "AGENT_TOKEN": "test-agent-token"})
+                    "AGENT_TOKEN": "test-agent-token",
+                    # Короткие таймауты мёртвого пира для интеграционного теста.
+                    "SCHOOL_WS_RECV_TIMEOUT": "0.2",
+                    "SCHOOL_WS_PING_INTERVAL": "0.3",
+                    "SCHOOL_WS_SILENCE_TIMEOUT": "1.0"})
         for name in ("INSTABOX_API_KEY", "PRIZED_API_KEY",
                      "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
             env.pop(name, None)
@@ -502,6 +622,34 @@ class HubSchoolWsIntegrationTest(unittest.TestCase):
             self.assertEqual(host_msg["hostId"], guest_joined["selfId"])
         finally:
             host.close()
+            if guest is not None:
+                guest.close()
+
+    def test_silent_host_dropped_and_host_migrates(self):
+        # Хост не закрывает сокет и не шлёт close, а просто молчит и не
+        # отвечает на серверные ping (полуоткрытое соединение за прокси).
+        # Сервер должен сам отключить его по тишине (~1с в тесте) и
+        # передать хоста гостю, который на ping отвечает.
+        host = WsClient(self.port)
+        guest = None
+        try:
+            host.send_json({"t": "create", "name": "Алекс"})
+            joined = host.recv_json()
+            guest = WsClient(self.port)
+            guest.send_json({"t": "join", "code": joined["code"],
+                             "name": "Маша"})
+            guest_joined = guest.recv_json()
+            self.assertEqual(host.recv_json()["t"], "player")
+            # Дальше хост молчит; гость ждёт leave+host (pong'и шлёт сам).
+            messages = [guest.recv_json(), guest.recv_json()]
+            self.assertEqual(sorted(m["t"] for m in messages),
+                             ["host", "leave"])
+            host_msg = [m for m in messages if m["t"] == "host"][0]
+            self.assertEqual(host_msg["hostId"], guest_joined["selfId"])
+            leave_msg = [m for m in messages if m["t"] == "leave"][0]
+            self.assertEqual(leave_msg["id"], joined["selfId"])
+        finally:
+            host.sock.close()
             if guest is not None:
                 guest.close()
 
