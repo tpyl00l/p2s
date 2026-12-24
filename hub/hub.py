@@ -9,6 +9,8 @@
 - Telegram-хранилище: webhook бота (см. telegram_storage.py);
 - мультиплеер игры «Побег учеников из школы»: публичный WebSocket
   /school-ws, комнаты в памяти (см. school_ws.py);
+- анонимный счётчик пасхалки игры: /school-easteregg хранит только
+  общее число нажатий в памяти, без идентификаторов игроков;
 - GET /health без авторизации — его дёргает Cloudflare Worker по cron,
   чтобы бесплатный Render-сервис не засыпал.
 
@@ -16,6 +18,7 @@
 при рестарте хаба. Секреты только из переменных окружения, в логи не пишутся.
 """
 
+import collections
 import hashlib
 import hmac
 import html
@@ -45,6 +48,17 @@ MAX_QUEUE_PER_PEER = 200               # сообщений на одного п
 MESSAGE_TTL = 3600                     # сообщения живут 1 час
 ONLINE_WINDOW = 90                     # heartbeat свежее 90 c = онлайн
 SESSION_TTL = 7 * 24 * 3600
+EASTEREGG_PATH = "/school-easteregg"
+EASTEREGG_RATE_LIMIT = 60              # инкрементов в скользящее окно
+EASTEREGG_RATE_WINDOW = 60.0           # секунд
+EASTEREGG_MAX_DRAIN = 64 * 1024        # тело не читаем по смыслу, только дренируем
+EASTEREGG_CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Max-Age": "86400",
+    "Cache-Control": "no-store",
+}
 
 STARTED_AT = time.time()
 
@@ -93,6 +107,45 @@ def log(message):
 
 def env(name, default=""):
     return os.environ.get(name, default)
+
+
+class EasterEggCounter:
+    """Анонимный счётчик пасхалки: только общее число и метки rate-limit.
+
+    Никаких IP, User-Agent, кук, тел запросов или иных идентификаторов
+    здесь нет и быть не должно: лимит глобальный, а не на игрока.
+    Состояние только в памяти и сбрасывается при рестарте хаба.
+    """
+
+    def __init__(self, limit=EASTEREGG_RATE_LIMIT,
+                 window=EASTEREGG_RATE_WINDOW):
+        self.limit = limit
+        self.window = float(window)
+        self._count = 0
+        self._hits = collections.deque()  # monotonic-метки принятых POST
+        self._lock = threading.Lock()
+
+    def count(self):
+        with self._lock:
+            return self._count
+
+    def increment(self, now=None):
+        """(принято, счётчик, retry_after_сек) для одного POST."""
+        if now is None:
+            now = time.monotonic()
+        with self._lock:
+            cutoff = now - self.window
+            while self._hits and self._hits[0] <= cutoff:
+                self._hits.popleft()
+            if len(self._hits) >= self.limit:
+                retry_after = max(1, int(self._hits[0] + self.window - now + 0.999))
+                return False, self._count, retry_after
+            self._hits.append(now)
+            self._count += 1
+            return True, self._count, 0
+
+
+_easteregg_counter = EasterEggCounter()
 
 
 # ---------------------------------------------------------------------------
@@ -529,6 +582,8 @@ class HubHandler(BaseHTTPRequestHandler):
     server_version = "p2s-hub/1.0"
 
     def log_message(self, fmt, *args):  # тихий лог без query-строк с секретами
+        if urllib.parse.urlparse(self.path).path == EASTEREGG_PATH:
+            return  # пасхалка анонимна: даже сам факт запроса не логируем
         log("{} {} {}".format(self.command, urllib.parse.urlparse(self.path).path, fmt % args))
 
     # --- помощники -------------------------------------------------------
@@ -559,6 +614,56 @@ class HubHandler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             raise ValueError("ожидается JSON-объект")
         return data
+
+    def _drain_ignored_body(self):
+        """Слить тело запроса пасхалки, не разбирая и не сохраняя его.
+
+        Возвращает False, если тело слишком большое или длина битая:
+        тогда соединение закрываем, чтобы не читать чужой мусор дальше.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.close_connection = True
+            return False
+        if length < 0 or length > EASTEREGG_MAX_DRAIN:
+            self.close_connection = True
+            return False
+        remaining = length
+        while remaining:
+            chunk = self.rfile.read(min(remaining, 8192))
+            if not chunk:
+                self.close_connection = True
+                return False
+            remaining -= len(chunk)
+        return True
+
+    def _handle_easteregg(self, method):
+        """Анонимный счётчик пасхалки: GET читает, POST считает, OPTIONS — CORS.
+
+        Тело, куки и заголовки игрока игнорируются полностью; в памяти
+        только общее число и глобальный rate-limit без идентификаторов.
+        """
+        if not self._drain_ignored_body():
+            self._send(413, {"ok": False, "error": "тело запроса слишком большое"},
+                       headers=dict(EASTEREGG_CORS_HEADERS))
+            return
+        if method == "OPTIONS":
+            self._send(204, b"", headers=dict(EASTEREGG_CORS_HEADERS))
+        elif method == "GET":
+            self._send(200, {"count": _easteregg_counter.count()},
+                       headers=dict(EASTEREGG_CORS_HEADERS))
+        else:  # POST
+            accepted, count, retry_after = _easteregg_counter.increment()
+            if accepted:
+                self._send(200, {"ok": True, "count": count},
+                           headers=dict(EASTEREGG_CORS_HEADERS))
+            else:
+                headers = dict(EASTEREGG_CORS_HEADERS)
+                headers["Retry-After"] = str(retry_after)
+                self._send(429, {"ok": False, "error": "rate limit",
+                                 "count": count, "retry_after": retry_after},
+                           headers=headers)
 
     def _session_ok(self):
         cookie = self.headers.get("Cookie") or ""
@@ -686,6 +791,13 @@ class HubHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 log("GET {} error: {}".format(path, exc))
             return
+        if path == EASTEREGG_PATH:
+            try:
+                self._handle_easteregg("GET")
+            except Exception:
+                self._send(500, {"ok": False, "error": "внутренняя ошибка"},
+                           headers=dict(EASTEREGG_CORS_HEADERS))
+            return
         try:
             if path == "/health":
                 self._send(200, {"ok": True, "service": "p2s-hub",
@@ -739,6 +851,13 @@ class HubHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path == EASTEREGG_PATH:
+            try:
+                self._handle_easteregg("POST")
+            except Exception:
+                self._send(500, {"ok": False, "error": "внутренняя ошибка"},
+                           headers=dict(EASTEREGG_CORS_HEADERS))
+            return
         try:
             if path == "/login":
                 form = urllib.parse.parse_qs(self._read_body().decode("utf-8", "replace"))
@@ -864,6 +983,17 @@ class HubHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             log("POST {} error: {}".format(path, exc))
             self._send(500, {"error": "внутренняя ошибка"})
+
+    def do_OPTIONS(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path == EASTEREGG_PATH:
+            try:
+                self._handle_easteregg("OPTIONS")
+            except Exception:
+                self._send(500, {"ok": False, "error": "внутренняя ошибка"},
+                           headers=dict(EASTEREGG_CORS_HEADERS))
+            return
+        self._send(404, {"error": "не найдено"})
 
     def _wake_machine(self, machine_id):
         """Кнопка «Разбудить»: выбирает wake/resume/start по текущему состоянию."""

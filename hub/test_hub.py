@@ -110,6 +110,49 @@ class HubHttpTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
 
+    def test_easteregg_counter_anonymous(self):
+        # GET не инкрементит и отдаёт CORS без credentials.
+        status, headers, raw = self.request("GET", "/school-easteregg")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("access-control-allow-origin"), "*")
+        self.assertIn("GET", headers.get("access-control-allow-methods", ""))
+        self.assertIn("POST", headers.get("access-control-allow-methods", ""))
+        self.assertIn("OPTIONS", headers.get("access-control-allow-methods", ""))
+        self.assertEqual(headers.get("access-control-allow-headers"), "Content-Type")
+        self.assertNotIn("access-control-allow-credentials", headers)
+        before = json.loads(raw.decode())["count"]
+        status, payload = self.request_json("GET", "/school-easteregg")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"count": before})
+
+        # OPTIONS — preflight, счётчик не трогает.
+        status, headers, raw = self.request(
+            "OPTIONS", "/school-easteregg",
+            headers={"Origin": "https://example.invalid",
+                     "Access-Control-Request-Method": "POST",
+                     "Access-Control-Request-Headers": "Content-Type"})
+        self.assertEqual(status, 204)
+        self.assertEqual(raw, b"")
+        self.assertEqual(headers.get("access-control-allow-origin"), "*")
+        _status, payload = self.request_json("GET", "/school-easteregg")
+        self.assertEqual(payload["count"], before)
+
+        # POST инкрементит ровно на 1; тело с «идентификаторами» игнорируется
+        # и не эхоится в ответ.
+        status, headers, raw = self.request(
+            "POST", "/school-easteregg",
+            body=json.dumps({"device": "secret-model", "ad_id": "secret-id"}).encode(),
+            headers={"Content-Type": "application/json",
+                     "Cookie": "session=secret-cookie",
+                     "User-Agent": "SecretAgent/1.0"})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("access-control-allow-origin"), "*")
+        self.assertNotIn(b"secret", raw)
+        self.assertEqual(json.loads(raw.decode()),
+                         {"ok": True, "count": before + 1})
+        _status, payload = self.request_json("GET", "/school-easteregg")
+        self.assertEqual(payload["count"], before + 1)
+
     def test_login_wrong_and_right(self):
         body = urllib.parse.urlencode({"password": "wrong"})
         status, _headers, raw = self.request(
@@ -238,6 +281,45 @@ class HubHttpTest(unittest.TestCase):
         status, payload = self.request_json("POST", "/telegram/webhook", {"message": {}})
         self.assertEqual(status, 503)
         self.assertIn("error", payload)
+
+
+class EasterEggCounterTest(unittest.TestCase):
+    """Глобальный rate-limit счётчика без идентификаторов игроков."""
+
+    def test_rate_limit_and_window_expiry(self):
+        hub = load_hub_module()
+        counter = hub.EasterEggCounter(limit=3, window=60.0)
+        self.assertEqual(counter.count(), 0)
+        for expected in (1, 2, 3):
+            accepted, count, retry_after = counter.increment(now=1000.0)
+            self.assertTrue(accepted)
+            self.assertEqual(count, expected)
+            self.assertEqual(retry_after, 0)
+        accepted, count, retry_after = counter.increment(now=1000.0)
+        self.assertFalse(accepted)
+        self.assertEqual(count, 3)  # отказ не инкрементит
+        self.assertGreaterEqual(retry_after, 1)
+        self.assertLessEqual(retry_after, 60)
+        # Окно уехало — снова можно.
+        accepted, count, _retry = counter.increment(now=1061.0)
+        self.assertTrue(accepted)
+        self.assertEqual(count, 4)
+
+    def test_counter_thread_safe(self):
+        import threading
+        hub = load_hub_module()
+        counter = hub.EasterEggCounter(limit=10000, window=60.0)
+
+        def hit():
+            for _ in range(250):
+                counter.increment()
+
+        threads = [threading.Thread(target=hit) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(counter.count(), 2000)
 
 
 class WatchdogLogicTest(unittest.TestCase):
