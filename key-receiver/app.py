@@ -123,7 +123,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         upload_path = env("UPLOAD_PATH")
-        path = urllib.parse.urlsplit(self.path).path
+        path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
         if not upload_path or not secrets.compare_digest(path, upload_path):
             return self._not_found()
         length = self.headers.get("Content-Length")
