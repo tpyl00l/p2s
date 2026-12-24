@@ -7,6 +7,8 @@
 - watchdog: следит за машинами InstaBox и боксами Prized, будит/поднимает их по API;
 - relay: серверы общаются peer-to-peer через хаб (heartbeat/send/inbox);
 - Telegram-хранилище: webhook бота (см. telegram_storage.py);
+- мультиплеер игры «Побег учеников из школы»: публичный WebSocket
+  /school-ws, комнаты в памяти (см. school_ws.py);
 - GET /health без авторизации — его дёргает Cloudflare Worker по cron,
   чтобы бесплатный Render-сервис не засыпал.
 
@@ -19,6 +21,8 @@ import hmac
 import html
 import json
 import os
+import queue
+import struct
 import threading
 import time
 import urllib.error
@@ -30,8 +34,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
     from telegram_storage import TelegramStorage, TelegramError
+    import school_ws
 except ImportError:  # запуск как модуль пакета
     from hub.telegram_storage import TelegramStorage, TelegramError
+    from hub import school_ws
 
 INSTABOX_API = "https://api.instabox.sh"
 PRIZED_API = "https://api.prized.dev/api/v1"
@@ -570,10 +576,119 @@ class HubHandler(BaseHTTPRequestHandler):
         header = self.headers.get("Authorization") or ""
         return hmac.compare_digest(header, "Bearer " + token)
 
+    # --- WebSocket мультиплеера игры --------------------------------------
+    def _handle_school_ws(self):
+        """GET /school-ws с апгрейдом до WebSocket (протокол — school_ws.py).
+
+        Публичный эндпоинт без авторизации: игра подключается с телефона
+        и из браузера, комнатный код — единственный «ключ». Панель и
+        публичный сайт этот путь не используют.
+        """
+        upgrade = (self.headers.get("Upgrade") or "").lower()
+        connection = (self.headers.get("Connection") or "").lower()
+        key = self.headers.get("Sec-WebSocket-Key") or ""
+        version = self.headers.get("Sec-WebSocket-Version") or ""
+        if upgrade != "websocket" or "upgrade" not in connection or not key \
+                or version != "13":
+            self._send(426, {"error": "нужен WebSocket-апгрейд (RFC 6455)"},
+                       headers={"Upgrade": "websocket"})
+            return
+        self.close_connection = True
+        # Исходящая очередь на соединение: send_json никогда не блокируется
+        # на медленном клиенте, пишет в сокет отдельный поток. Переполнилась
+        # очередь — клиент безнадёжно отстал, соединение закрываем.
+        outbox = queue.Queue(maxsize=256)
+        writer_stop = threading.Event()
+
+        def send_raw(data):
+            try:
+                outbox.put_nowait(data)
+            except queue.Full:
+                try:
+                    self.connection.shutdown(2)
+                except OSError:
+                    pass
+
+        def send_json(message):
+            send_raw(school_ws.encode_frame(
+                json.dumps(message, ensure_ascii=False)))
+
+        def writer():
+            while not writer_stop.is_set():
+                try:
+                    data = outbox.get(timeout=1.0)
+                except queue.Empty:
+                    continue
+                if data is None:
+                    return
+                try:
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                except OSError:
+                    return
+
+        conn = school_ws.Connection(send_json)
+        if not school_ws.GAME.register(conn):
+            self._send(503, {"error": "сервер игры переполнен"})
+            return
+        try:
+            self.connection.settimeout(school_ws.CONNECTION_IDLE_TIMEOUT)
+            handshake = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                "Sec-WebSocket-Accept: {}\r\n\r\n"
+            ).format(school_ws.accept_key(key))
+            self.wfile.write(handshake.encode("ascii"))
+            self.wfile.flush()
+            threading.Thread(target=writer, daemon=True,
+                             name="school-ws-writer").start()
+            log("school-ws: подключение {}".format(self.client_address[0]))
+            reader = school_ws.FrameReader(self.rfile, send_raw)
+            while True:
+                try:
+                    message = reader.read_message()
+                except school_ws.WsProtocolError as exc:
+                    try:
+                        send_raw(school_ws.encode_frame(
+                            struct.pack("!H", exc.code), opcode=0x8))
+                    except OSError:
+                        pass
+                    break
+                except (EOFError, OSError):
+                    break
+                if message is None:  # клиент прислал close
+                    break
+                opcode, payload = message
+                if opcode != 0x1:
+                    conn.error("нужны только текстовые JSON-сообщения")
+                    continue
+                try:
+                    text = payload.decode("utf-8")
+                except UnicodeDecodeError:
+                    if not school_ws.GAME.handle_text(conn, ""):
+                        break
+                    continue
+                if not school_ws.GAME.handle_text(conn, text):
+                    break
+        finally:
+            school_ws.GAME.disconnect(conn)
+            writer_stop.set()
+            try:
+                outbox.put_nowait(None)
+            except queue.Full:
+                pass
+
     # --- GET -------------------------------------------------------------
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path == school_ws.WS_PATH:
+            try:
+                self._handle_school_ws()
+            except Exception as exc:
+                log("GET {} error: {}".format(path, exc))
+            return
         try:
             if path == "/health":
                 self._send(200, {"ok": True, "service": "p2s-hub",
@@ -796,6 +911,8 @@ def main():
     if not env("AGENT_TOKEN"):
         log("ВНИМАНИЕ: AGENT_TOKEN не задан, агенты не смогут подключиться")
     server = ThreadingHTTPServer(("0.0.0.0", port), HubHandler)
+    # Долгие WebSocket-подключения игры не должны мешать остановке процесса.
+    server.daemon_threads = True
     log("p2s-hub слушает порт {}".format(port))
     try:
         server.serve_forever()
