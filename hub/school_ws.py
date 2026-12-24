@@ -9,6 +9,8 @@
 Протокол — JSON-текстовые фреймы:
 
 Клиент -> сервер:
+  {t:'auth', password}                     пароль мультиплеера (обязательно первым;
+                                           create/join без успешной auth запрещены)
   {t:'create', name}                       создать комнату (хост = создатель)
   {t:'join', code, name}                   войти в комнату по 6-символьному коду
   {t:'state', floor,x,y,z,yaw,pitch,anim,held}   позиция игрока, ~10 раз/сек
@@ -18,6 +20,7 @@
   {t:'ping'}
 
 Сервер -> клиент:
+  {t:'auth_ok'}           пароль принят, можно create/join
   {t:'joined', code, selfId, hostId, players:[...], events:[...]}
   {t:'player', player}    новый игрок или обновление его состояния
   {t:'leave', id}
@@ -35,6 +38,7 @@
 
 import base64
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -48,6 +52,12 @@ from collections import deque
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_PATH = "/school-ws"
+
+# SHA-256 пароля мультиплеера: сам пароль в коде и репозитории не хранится,
+# сервер сравнивает хэш присланного пароля с этим значением (compare_digest).
+MULTIPLAYER_PASSWORD_SHA256 = (
+    "94a2ff94a84580540401247c36dce69d2880416c7e0e26c4576b4782e08bbf00"
+)
 
 MAX_MESSAGE_BYTES = 64 * 1024     # один JSON-фрейм клиента
 MAX_EVENT_DATA_BYTES = 8 * 1024   # сериализованный data у события мира
@@ -97,6 +107,7 @@ RATE_LIMITS = {
     "chat": (10, 10.0),
     "create": (10, 60.0),
     "join": (10, 60.0),
+    "auth": (5, 60.0),
     "ping": (30, 10.0),
     "_all": (600, 10.0),
 }
@@ -360,6 +371,7 @@ class Connection:
         self.send_json = send_json
         self.room_code = None
         self.player_id = None
+        self.authenticated = False
         self.malformed = 0
         self._rate = {}              # тип -> deque[timestamps]
         self._last_rate_error = 0.0
@@ -493,8 +505,31 @@ class SchoolGame:
             conn.error("сначала создайте комнату или войдите по коду")
         return room, player
 
-    # -- create / join --------------------------------------------------------
+    # -- auth / create / join -------------------------------------------------
+    def _msg_auth(self, conn, msg, now):
+        if conn.authenticated:
+            conn.send_json({"t": "auth_ok"})
+            return
+        password = msg.get("password")
+        ok = False
+        if isinstance(password, str) and 1 <= len(password) <= 128:
+            digest = hashlib.sha256(password.encode("utf-8")).hexdigest()
+            ok = hmac.compare_digest(digest, MULTIPLAYER_PASSWORD_SHA256)
+        if not ok:
+            conn.error("Неверный пароль мультиплеера")
+            return
+        conn.authenticated = True
+        conn.send_json({"t": "auth_ok"})
+
+    def _require_auth(self, conn):
+        if not conn.authenticated:
+            conn.error("сначала введите пароль мультиплеера")
+            return False
+        return True
+
     def _msg_create(self, conn, msg, now):
+        if not self._require_auth(conn):
+            return
         name = clean_name(msg.get("name"))
         if name is None:
             conn.error("имя: 1-24 символа, буквы, цифры, пробел, точка, дефис")
@@ -513,6 +548,8 @@ class SchoolGame:
             self._add_player_locked(conn, room, name, now)
 
     def _msg_join(self, conn, msg, now):
+        if not self._require_auth(conn):
+            return
         name = clean_name(msg.get("name"))
         if name is None:
             conn.error("имя: 1-24 символа, буквы, цифры, пробел, точка, дефис")

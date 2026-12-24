@@ -6,6 +6,7 @@
 """
 
 import base64
+import hashlib
 import http.client
 import io
 import json
@@ -22,6 +23,18 @@ sys.path.insert(0, HUB_DIR)
 
 import school_ws  # noqa: E402
 
+# Тестовый пароль: в тестах хэш модуля временно подменяется на его хэш,
+# продакшн-хэш в school_ws.py при этом не трогается.
+TEST_PASSWORD = "test-multiplayer-password"
+TEST_PASSWORD_SHA256 = hashlib.sha256(TEST_PASSWORD.encode()).hexdigest()
+
+
+def patch_password_hash(test_case):
+    original = school_ws.MULTIPLAYER_PASSWORD_SHA256
+    school_ws.MULTIPLAYER_PASSWORD_SHA256 = TEST_PASSWORD_SHA256
+    test_case.addCleanup(
+        setattr, school_ws, "MULTIPLAYER_PASSWORD_SHA256", original)
+
 
 class FakeClock:
     def __init__(self):
@@ -34,11 +47,15 @@ class FakeClock:
 class FakeClient:
     """Соединение без сокета: собирает отправленные сообщения."""
 
-    def __init__(self, game):
+    def __init__(self, game, auth=True):
         self.messages = []
         self.conn = school_ws.Connection(self.messages.append)
         assert game.register(self.conn)
         self.game = game
+        if auth:
+            self.send({"t": "auth", "password": TEST_PASSWORD})
+            assert self.last("auth_ok"), self.messages
+            self.clear()
 
     def send(self, message):
         if not isinstance(message, str):
@@ -66,6 +83,7 @@ def make_room(game, name="Алекс"):
 
 class SchoolGameTest(unittest.TestCase):
     def setUp(self):
+        patch_password_hash(self)
         self.clock = FakeClock()
         self.game = school_ws.SchoolGame(clock=self.clock)
 
@@ -88,6 +106,63 @@ class SchoolGameTest(unittest.TestCase):
         # Хост узнал о новом игроке.
         player_msg = host.last("player")
         self.assertEqual(player_msg["player"]["name"], "Маша")
+
+    def test_create_join_without_auth_rejected(self):
+        host, joined = make_room(self.game)
+        stranger = FakeClient(self.game, auth=False)
+        stranger.send({"t": "create", "name": "Гость"})
+        self.assertIn("пароль", stranger.last("error")["message"])
+        self.assertIsNone(stranger.last("joined"))
+        stranger.clear()
+        stranger.send({"t": "join", "code": joined["code"], "name": "Гость"})
+        self.assertIn("пароль", stranger.last("error")["message"])
+        self.assertIsNone(stranger.last("joined"))
+        # ping без auth разрешён.
+        stranger.send({"t": "ping"})
+        self.assertIsNotNone(stranger.last("pong"))
+
+    def test_auth_wrong_then_right_password(self):
+        client = FakeClient(self.game, auth=False)
+        for bad in ("wrong", "", "x" * 129, 42, None):
+            client.clear()
+            client.send({"t": "auth", "password": bad})
+            self.assertEqual(client.last("error")["message"],
+                             "Неверный пароль мультиплеера", bad)
+            self.assertIsNone(client.last("auth_ok"))
+        self.clock.now += 61  # 5 неверных попыток исчерпали минутный лимит
+        client.clear()
+        client.send({"t": "auth", "password": TEST_PASSWORD})
+        self.assertIsNotNone(client.last("auth_ok"))
+        # Повторная auth после успеха снова отвечает auth_ok.
+        client.clear()
+        client.send({"t": "auth", "password": "уже не важно"})
+        self.assertIsNotNone(client.last("auth_ok"))
+        # После auth create и join работают.
+        client.send({"t": "create", "name": "Алекс"})
+        joined = client.last("joined")
+        self.assertIsNotNone(joined)
+        guest = FakeClient(self.game, auth=False)
+        guest.send({"t": "auth", "password": TEST_PASSWORD})
+        guest.send({"t": "join", "code": joined["code"], "name": "Маша"})
+        self.assertIsNotNone(guest.last("joined"))
+
+    def test_auth_rate_limit(self):
+        client = FakeClient(self.game, auth=False)
+        for _ in range(5):
+            client.clear()
+            client.send({"t": "auth", "password": "wrong"})
+            self.assertEqual(client.last("error")["message"],
+                             "Неверный пароль мультиплеера")
+        # Шестая попытка в ту же минуту — лимит, даже с верным паролем.
+        client.clear()
+        client.send({"t": "auth", "password": TEST_PASSWORD})
+        self.assertIsNone(client.last("auth_ok"))
+        self.assertIn("слишком много", client.last("error")["message"])
+        # Через минуту окно сдвинулось — верный пароль проходит.
+        self.clock.now += 61
+        client.clear()
+        client.send({"t": "auth", "password": TEST_PASSWORD})
+        self.assertIsNotNone(client.last("auth_ok"))
 
     def test_join_unknown_and_full_room(self):
         _host, joined = make_room(self.game)
@@ -399,6 +474,7 @@ class ServeConnectionTest(unittest.TestCase):
     """Мёртвый пир: ping при тишине, закрытие по silence, миграция хоста."""
 
     def setUp(self):
+        patch_password_hash(self)
         self.clock = FakeClock()
         self.game = school_ws.SchoolGame(clock=self.clock)
 
@@ -494,6 +570,10 @@ class WsClient:
     def send_json(self, message):
         self.send_frame(json.dumps(message).encode("utf-8"))
 
+    def auth(self):
+        self.send_json({"t": "auth", "password": TEST_PASSWORD})
+        assert self.recv_json()["t"] == "auth_ok"
+
     def _read(self, count):
         while len(self.buffer) < count:
             chunk = self.sock.recv(4096)
@@ -547,8 +627,16 @@ class HubSchoolWsIntegrationTest(unittest.TestCase):
         for name in ("INSTABOX_API_KEY", "PRIZED_API_KEY",
                      "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
             env.pop(name, None)
+        # Хаб запускается обёрткой, которая подменяет хэш пароля на тестовый
+        # (продакшн-пароль тестам неизвестен и не нужен).
+        wrapper = (
+            "import hashlib, school_ws;"
+            "school_ws.MULTIPLAYER_PASSWORD_SHA256 ="
+            " hashlib.sha256({!r}.encode()).hexdigest();"
+            "import hub; hub.main()"
+        ).format(TEST_PASSWORD)
         cls.proc = subprocess.Popen(
-            [sys.executable, os.path.join(HUB_DIR, "hub.py")],
+            [sys.executable, "-c", wrapper], cwd=HUB_DIR,
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True)
         deadline = time.time() + 15
@@ -582,16 +670,35 @@ class HubSchoolWsIntegrationTest(unittest.TestCase):
         self.assertEqual(response.status, 426)
         response.read()
 
+    def test_auth_required_over_real_websocket(self):
+        client = WsClient(self.port)
+        try:
+            client.send_json({"t": "create", "name": "Гость"})
+            rejected = client.recv_json()
+            self.assertEqual(rejected["t"], "error")
+            self.assertIn("пароль", rejected["message"])
+            client.send_json({"t": "auth", "password": "wrong"})
+            wrong = client.recv_json()
+            self.assertEqual(wrong["message"],
+                             "Неверный пароль мультиплеера")
+            client.auth()
+            client.send_json({"t": "create", "name": "Алекс"})
+            self.assertEqual(client.recv_json()["t"], "joined")
+        finally:
+            client.close()
+
     def test_two_players_over_real_websocket(self):
         host = WsClient(self.port)
         guest = None
         try:
+            host.auth()
             host.send_json({"t": "create", "name": "Алекс"})
             joined = host.recv_json()
             self.assertEqual(joined["t"], "joined")
             code = joined["code"]
 
             guest = WsClient(self.port)
+            guest.auth()
             guest.send_json({"t": "join", "code": code, "name": "Маша"})
             guest_joined = guest.recv_json()
             self.assertEqual(len(guest_joined["players"]), 2)
@@ -633,9 +740,11 @@ class HubSchoolWsIntegrationTest(unittest.TestCase):
         host = WsClient(self.port)
         guest = None
         try:
+            host.auth()
             host.send_json({"t": "create", "name": "Алекс"})
             joined = host.recv_json()
             guest = WsClient(self.port)
+            guest.auth()
             guest.send_json({"t": "join", "code": joined["code"],
                              "name": "Маша"})
             guest_joined = guest.recv_json()
