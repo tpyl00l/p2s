@@ -11,6 +11,8 @@
   /school-ws, комнаты в памяти (см. school_ws.py);
 - анонимный счётчик пасхалки игры: /school-easteregg хранит только
   общее число нажатий в памяти, без идентификаторов игроков;
+- анонимная статистика игры: /school-stats хранит только два общих
+  числа (первые запуски и запуски) в памяти, без данных устройств;
 - GET /health без авторизации — его дёргает Cloudflare Worker по cron,
   чтобы бесплатный Render-сервис не засыпал.
 
@@ -59,6 +61,12 @@ EASTEREGG_CORS_HEADERS = {
     "Access-Control-Max-Age": "86400",
     "Cache-Control": "no-store",
 }
+STATS_PATH = "/school-stats"
+STATS_INSTALL_PATH = "/school-stats/install"
+STATS_LAUNCH_PATH = "/school-stats/launch"
+STATS_RATE_LIMIT = 120                # принятых POST суммарно в окно
+STATS_RATE_WINDOW = 60.0              # секунд
+STATS_CORS_HEADERS = dict(EASTEREGG_CORS_HEADERS)
 
 STARTED_AT = time.time()
 
@@ -146,6 +154,56 @@ class EasterEggCounter:
 
 
 _easteregg_counter = EasterEggCounter()
+
+
+class SchoolStatsCounter:
+    """Анонимная статистика игры: только два общих числа в памяти.
+
+    installs — приблизительное число первых запусков (клиент шлёт install
+    один раз при первом запуске на устройстве по локальному флагу без ID;
+    переустановка или очистка данных посчитается снова), launches — общее
+    число запусков. Никаких IP, User-Agent, кук, тел запросов, имён/моделей
+    устройств, геолокации или рекламных идентификаторов здесь нет: лимит
+    глобальный, а не на игрока. Состояние сбрасывается при рестарте хаба.
+    """
+
+    def __init__(self, limit=STATS_RATE_LIMIT, window=STATS_RATE_WINDOW):
+        self.limit = limit
+        self.window = float(window)
+        self._installs = 0
+        self._launches = 0
+        self._hits = collections.deque()  # monotonic-метки принятых POST
+        self._lock = threading.Lock()
+
+    def snapshot(self):
+        with self._lock:
+            return {"installs": self._installs, "launches": self._launches}
+
+    def increment(self, kind, now=None):
+        """(принято, снимок чисел, retry_after_сек) для одного POST."""
+        if kind not in ("install", "launch"):
+            raise ValueError("kind должен быть install или launch")
+        if now is None:
+            now = time.monotonic()
+        with self._lock:
+            cutoff = now - self.window
+            while self._hits and self._hits[0] <= cutoff:
+                self._hits.popleft()
+            snapshot = {"installs": self._installs,
+                        "launches": self._launches}
+            if len(self._hits) >= self.limit:
+                retry_after = max(1, int(self._hits[0] + self.window - now + 0.999))
+                return False, snapshot, retry_after
+            self._hits.append(now)
+            if kind == "install":
+                self._installs += 1
+            else:
+                self._launches += 1
+            return True, {"installs": self._installs,
+                          "launches": self._launches}, 0
+
+
+_stats_counter = SchoolStatsCounter()
 
 
 # ---------------------------------------------------------------------------
@@ -582,8 +640,10 @@ class HubHandler(BaseHTTPRequestHandler):
     server_version = "p2s-hub/1.0"
 
     def log_message(self, fmt, *args):  # тихий лог без query-строк с секретами
-        if urllib.parse.urlparse(self.path).path == EASTEREGG_PATH:
-            return  # пасхалка анонимна: даже сам факт запроса не логируем
+        path = urllib.parse.urlparse(self.path).path
+        if path == EASTEREGG_PATH or path == STATS_PATH \
+                or path.startswith(STATS_PATH + "/"):
+            return  # пасхалка и статистика анонимны: факт запроса не логируем
         log("{} {} {}".format(self.command, urllib.parse.urlparse(self.path).path, fmt % args))
 
     # --- помощники -------------------------------------------------------
@@ -664,6 +724,38 @@ class HubHandler(BaseHTTPRequestHandler):
                 self._send(429, {"ok": False, "error": "rate limit",
                                  "count": count, "retry_after": retry_after},
                            headers=headers)
+
+    def _handle_stats(self, method, path):
+        """Анонимная статистика игры: GET читает, POST считает, OPTIONS — CORS.
+
+        Тело, куки и заголовки игрока игнорируются полностью; в памяти
+        только два общих числа и глобальный rate-limit без идентификаторов.
+        """
+        if not self._drain_ignored_body():
+            self._send(413, {"ok": False, "error": "тело запроса слишком большое"},
+                       headers=dict(STATS_CORS_HEADERS))
+            return
+        if method == "OPTIONS":
+            self._send(204, b"", headers=dict(STATS_CORS_HEADERS))
+        elif method == "GET" and path == STATS_PATH:
+            self._send(200, _stats_counter.snapshot(),
+                       headers=dict(STATS_CORS_HEADERS))
+        elif method == "POST" and path in (STATS_INSTALL_PATH,
+                                           STATS_LAUNCH_PATH):
+            kind = "install" if path == STATS_INSTALL_PATH else "launch"
+            accepted, snapshot, retry_after = _stats_counter.increment(kind)
+            if accepted:
+                self._send(200, snapshot, headers=dict(STATS_CORS_HEADERS))
+            else:
+                headers = dict(STATS_CORS_HEADERS)
+                headers["Retry-After"] = str(retry_after)
+                body = {"ok": False, "error": "rate limit",
+                        "retry_after": retry_after}
+                body.update(snapshot)
+                self._send(429, body, headers=headers)
+        else:
+            self._send(404, {"ok": False, "error": "не найдено"},
+                       headers=dict(STATS_CORS_HEADERS))
 
     def _session_ok(self):
         cookie = self.headers.get("Cookie") or ""
@@ -798,6 +890,13 @@ class HubHandler(BaseHTTPRequestHandler):
                 self._send(500, {"ok": False, "error": "внутренняя ошибка"},
                            headers=dict(EASTEREGG_CORS_HEADERS))
             return
+        if path == STATS_PATH or path.startswith(STATS_PATH + "/"):
+            try:
+                self._handle_stats("GET", path)
+            except Exception:
+                self._send(500, {"ok": False, "error": "внутренняя ошибка"},
+                           headers=dict(STATS_CORS_HEADERS))
+            return
         try:
             if path == "/health":
                 self._send(200, {"ok": True, "service": "p2s-hub",
@@ -857,6 +956,13 @@ class HubHandler(BaseHTTPRequestHandler):
             except Exception:
                 self._send(500, {"ok": False, "error": "внутренняя ошибка"},
                            headers=dict(EASTEREGG_CORS_HEADERS))
+            return
+        if path == STATS_PATH or path.startswith(STATS_PATH + "/"):
+            try:
+                self._handle_stats("POST", path)
+            except Exception:
+                self._send(500, {"ok": False, "error": "внутренняя ошибка"},
+                           headers=dict(STATS_CORS_HEADERS))
             return
         try:
             if path == "/login":
@@ -992,6 +1098,13 @@ class HubHandler(BaseHTTPRequestHandler):
             except Exception:
                 self._send(500, {"ok": False, "error": "внутренняя ошибка"},
                            headers=dict(EASTEREGG_CORS_HEADERS))
+            return
+        if path == STATS_PATH or path.startswith(STATS_PATH + "/"):
+            try:
+                self._handle_stats("OPTIONS", path)
+            except Exception:
+                self._send(500, {"ok": False, "error": "внутренняя ошибка"},
+                           headers=dict(STATS_CORS_HEADERS))
             return
         self._send(404, {"error": "не найдено"})
 

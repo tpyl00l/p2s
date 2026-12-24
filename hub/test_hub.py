@@ -153,6 +153,65 @@ class HubHttpTest(unittest.TestCase):
         _status, payload = self.request_json("GET", "/school-easteregg")
         self.assertEqual(payload["count"], before + 1)
 
+    def test_school_stats_anonymous(self):
+        # GET отдаёт только два числа и CORS без credentials, не инкрементит.
+        status, headers, raw = self.request("GET", "/school-stats")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("access-control-allow-origin"), "*")
+        self.assertNotIn("access-control-allow-credentials", headers)
+        before = json.loads(raw.decode())
+        self.assertEqual(set(before), {"installs", "launches"})
+        status, payload = self.request_json("GET", "/school-stats")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, before)
+
+        # OPTIONS — preflight на всех путях, числа не трогает.
+        for path in ("/school-stats", "/school-stats/install",
+                     "/school-stats/launch"):
+            status, headers, raw = self.request(
+                "OPTIONS", path,
+                headers={"Origin": "https://example.invalid",
+                         "Access-Control-Request-Method": "POST"})
+            self.assertEqual(status, 204)
+            self.assertEqual(raw, b"")
+            self.assertEqual(headers.get("access-control-allow-origin"), "*")
+        _status, payload = self.request_json("GET", "/school-stats")
+        self.assertEqual(payload, before)
+
+        # POST install увеличивает только installs; тело с «данными
+        # устройства» и заголовки игнорируются и не эхоятся.
+        status, headers, raw = self.request(
+            "POST", "/school-stats/install",
+            body=json.dumps({"device": "secret-model",
+                             "ad_id": "secret-id"}).encode(),
+            headers={"Content-Type": "application/json",
+                     "Cookie": "session=secret-cookie",
+                     "User-Agent": "SecretAgent/1.0"})
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"secret", raw)
+        self.assertEqual(json.loads(raw.decode()),
+                         {"installs": before["installs"] + 1,
+                          "launches": before["launches"]})
+
+        # POST launch увеличивает только launches.
+        status, payload = self.request_json("POST", "/school-stats/launch")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"installs": before["installs"] + 1,
+                                   "launches": before["launches"] + 1})
+        _status, payload = self.request_json("GET", "/school-stats")
+        self.assertEqual(payload, {"installs": before["installs"] + 1,
+                                   "launches": before["launches"] + 1})
+
+        # Неизвестный подпуть и POST на корень статистики — 404 без инкремента.
+        for method, path in (("POST", "/school-stats"),
+                             ("POST", "/school-stats/device"),
+                             ("GET", "/school-stats/install")):
+            status, _payload = self.request_json(method, path)
+            self.assertEqual(status, 404, (method, path))
+        _status, payload = self.request_json("GET", "/school-stats")
+        self.assertEqual(payload, {"installs": before["installs"] + 1,
+                                   "launches": before["launches"] + 1})
+
     def test_login_wrong_and_right(self):
         body = urllib.parse.urlencode({"password": "wrong"})
         status, _headers, raw = self.request(
@@ -320,6 +379,43 @@ class EasterEggCounterTest(unittest.TestCase):
         for thread in threads:
             thread.join()
         self.assertEqual(counter.count(), 2000)
+
+
+class SchoolStatsCounterTest(unittest.TestCase):
+    """Два общих числа и суммарный rate-limit без идентификаторов."""
+
+    def test_initial_zeros_and_separate_counts(self):
+        hub = load_hub_module()
+        counter = hub.SchoolStatsCounter(limit=10, window=60.0)
+        self.assertEqual(counter.snapshot(), {"installs": 0, "launches": 0})
+        accepted, snapshot, retry_after = counter.increment("install", now=1000.0)
+        self.assertTrue(accepted)
+        self.assertEqual(snapshot, {"installs": 1, "launches": 0})
+        self.assertEqual(retry_after, 0)
+        accepted, snapshot, _retry = counter.increment("launch", now=1000.0)
+        self.assertTrue(accepted)
+        self.assertEqual(snapshot, {"installs": 1, "launches": 1})
+        with self.assertRaises(ValueError):
+            counter.increment("device", now=1000.0)
+
+    def test_combined_rate_limit_and_window_expiry(self):
+        hub = load_hub_module()
+        counter = hub.SchoolStatsCounter(limit=3, window=60.0)
+        counter.increment("install", now=1000.0)
+        counter.increment("launch", now=1000.0)
+        accepted, snapshot, _retry = counter.increment("launch", now=1000.0)
+        self.assertTrue(accepted)
+        self.assertEqual(snapshot, {"installs": 1, "launches": 2})
+        # Лимит суммарный: следующий POST любого вида отклоняется без роста.
+        for kind in ("install", "launch"):
+            accepted, snapshot, retry_after = counter.increment(kind, now=1000.0)
+            self.assertFalse(accepted)
+            self.assertEqual(snapshot, {"installs": 1, "launches": 2})
+            self.assertGreaterEqual(retry_after, 1)
+            self.assertLessEqual(retry_after, 60)
+        accepted, snapshot, _retry = counter.increment("install", now=1061.0)
+        self.assertTrue(accepted)
+        self.assertEqual(snapshot, {"installs": 2, "launches": 2})
 
 
 class WatchdogLogicTest(unittest.TestCase):
