@@ -154,13 +154,16 @@ class HubHttpTest(unittest.TestCase):
         self.assertEqual(payload["count"], before + 1)
 
     def test_school_stats_anonymous(self):
-        # GET отдаёт только два числа и CORS без credentials, не инкрементит.
+        # GET отдаёт агрегаты и CORS без credentials, не инкрементит.
         status, headers, raw = self.request("GET", "/school-stats")
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("access-control-allow-origin"), "*")
         self.assertNotIn("access-control-allow-credentials", headers)
         before = json.loads(raw.decode())
-        self.assertEqual(set(before), {"installs", "launches"})
+        self.assertEqual(set(before), {"installs", "launches",
+                                       "last_install_at", "last_launch_at",
+                                       "launches_by_hour"})
+        self.assertEqual(len(before["launches_by_hour"]), 24)
         status, payload = self.request_json("GET", "/school-stats")
         self.assertEqual(status, 200)
         self.assertEqual(payload, before)
@@ -189,18 +192,22 @@ class HubHttpTest(unittest.TestCase):
                      "User-Agent": "SecretAgent/1.0"})
         self.assertEqual(status, 200)
         self.assertNotIn(b"secret", raw)
-        self.assertEqual(json.loads(raw.decode()),
-                         {"installs": before["installs"] + 1,
-                          "launches": before["launches"]})
+        payload = json.loads(raw.decode())
+        self.assertEqual(payload["installs"], before["installs"] + 1)
+        self.assertEqual(payload["launches"], before["launches"])
+        self.assertIsNotNone(payload["last_install_at"])
 
         # POST launch увеличивает только launches.
         status, payload = self.request_json("POST", "/school-stats/launch")
         self.assertEqual(status, 200)
-        self.assertEqual(payload, {"installs": before["installs"] + 1,
-                                   "launches": before["launches"] + 1})
+        self.assertEqual(payload["installs"], before["installs"] + 1)
+        self.assertEqual(payload["launches"], before["launches"] + 1)
+        self.assertIsNotNone(payload["last_launch_at"])
+        self.assertEqual(sum(payload["launches_by_hour"].values()),
+                         sum(before["launches_by_hour"].values()) + 1)
         _status, payload = self.request_json("GET", "/school-stats")
-        self.assertEqual(payload, {"installs": before["installs"] + 1,
-                                   "launches": before["launches"] + 1})
+        self.assertEqual(payload["installs"], before["installs"] + 1)
+        self.assertEqual(payload["launches"], before["launches"] + 1)
 
         # Неизвестный подпуть и POST на корень статистики — 404 без инкремента.
         for method, path in (("POST", "/school-stats"),
@@ -209,8 +216,8 @@ class HubHttpTest(unittest.TestCase):
             status, _payload = self.request_json(method, path)
             self.assertEqual(status, 404, (method, path))
         _status, payload = self.request_json("GET", "/school-stats")
-        self.assertEqual(payload, {"installs": before["installs"] + 1,
-                                   "launches": before["launches"] + 1})
+        self.assertEqual(payload["installs"], before["installs"] + 1)
+        self.assertEqual(payload["launches"], before["launches"] + 1)
 
     def test_login_wrong_and_right(self):
         body = urllib.parse.urlencode({"password": "wrong"})
@@ -387,16 +394,36 @@ class SchoolStatsCounterTest(unittest.TestCase):
     def test_initial_zeros_and_separate_counts(self):
         hub = load_hub_module()
         counter = hub.SchoolStatsCounter(limit=10, window=60.0)
-        self.assertEqual(counter.snapshot(), {"installs": 0, "launches": 0})
-        accepted, snapshot, retry_after = counter.increment("install", now=1000.0)
+        wall = 1798126200.0  # 2026-12-24T15:30:00Z
+        snapshot = counter.snapshot(wall_now=wall)
+        self.assertEqual(snapshot["installs"], 0)
+        self.assertEqual(snapshot["launches"], 0)
+        self.assertIsNone(snapshot["last_install_at"])
+        self.assertIsNone(snapshot["last_launch_at"])
+        self.assertEqual(len(snapshot["launches_by_hour"]), 24)
+        self.assertEqual(sum(snapshot["launches_by_hour"].values()), 0)
+        accepted, snapshot, retry_after = counter.increment(
+            "install", now=1000.0, wall_now=wall)
         self.assertTrue(accepted)
-        self.assertEqual(snapshot, {"installs": 1, "launches": 0})
+        self.assertEqual(snapshot["installs"], 1)
+        self.assertEqual(snapshot["launches"], 0)
+        self.assertEqual(snapshot["last_install_at"], "2026-12-24T15:30:00Z")
+        self.assertIsNone(snapshot["last_launch_at"])
         self.assertEqual(retry_after, 0)
-        accepted, snapshot, _retry = counter.increment("launch", now=1000.0)
+        accepted, snapshot, _retry = counter.increment(
+            "launch", now=1000.0, wall_now=wall)
         self.assertTrue(accepted)
-        self.assertEqual(snapshot, {"installs": 1, "launches": 1})
+        self.assertEqual(snapshot["installs"], 1)
+        self.assertEqual(snapshot["launches"], 1)
+        self.assertEqual(snapshot["last_launch_at"], "2026-12-24T15:30:00Z")
+        self.assertEqual(
+            snapshot["launches_by_hour"]["2026-12-24T15:00:00Z"], 1)
+        # Через 25 часов корзина уехала из окна, общее число осталось.
+        later = counter.snapshot(wall_now=wall + 25 * 3600)
+        self.assertEqual(later["launches"], 1)
+        self.assertEqual(sum(later["launches_by_hour"].values()), 0)
         with self.assertRaises(ValueError):
-            counter.increment("device", now=1000.0)
+            counter.increment("device", now=1000.0, wall_now=wall)
 
     def test_combined_rate_limit_and_window_expiry(self):
         hub = load_hub_module()
@@ -405,17 +432,17 @@ class SchoolStatsCounterTest(unittest.TestCase):
         counter.increment("launch", now=1000.0)
         accepted, snapshot, _retry = counter.increment("launch", now=1000.0)
         self.assertTrue(accepted)
-        self.assertEqual(snapshot, {"installs": 1, "launches": 2})
+        self.assertEqual((snapshot["installs"], snapshot["launches"]), (1, 2))
         # Лимит суммарный: следующий POST любого вида отклоняется без роста.
         for kind in ("install", "launch"):
             accepted, snapshot, retry_after = counter.increment(kind, now=1000.0)
             self.assertFalse(accepted)
-            self.assertEqual(snapshot, {"installs": 1, "launches": 2})
+            self.assertEqual((snapshot["installs"], snapshot["launches"]), (1, 2))
             self.assertGreaterEqual(retry_after, 1)
             self.assertLessEqual(retry_after, 60)
         accepted, snapshot, _retry = counter.increment("install", now=1061.0)
         self.assertTrue(accepted)
-        self.assertEqual(snapshot, {"installs": 2, "launches": 2})
+        self.assertEqual((snapshot["installs"], snapshot["launches"]), (2, 2))
 
 
 class WatchdogLogicTest(unittest.TestCase):

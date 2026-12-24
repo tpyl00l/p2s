@@ -12,7 +12,8 @@
 - анонимный счётчик пасхалки игры: /school-easteregg хранит только
   общее число нажатий в памяти, без идентификаторов игроков;
 - анонимная статистика игры: /school-stats хранит только два общих
-  числа (первые запуски и запуски) в памяти, без данных устройств;
+  числа (первые запуски и запуски), время последних событий и часовые
+  корзины запусков за 24 часа в памяти, без данных устройств;
 - GET /health без авторизации — его дёргает Cloudflare Worker по cron,
   чтобы бесплатный Render-сервис не засыпал.
 
@@ -172,35 +173,68 @@ class SchoolStatsCounter:
         self.window = float(window)
         self._installs = 0
         self._launches = 0
+        self._last_install_at = None   # epoch последнего принятого install
+        self._last_launch_at = None    # epoch последнего принятого launch
+        self._launches_by_hour = {}    # epoch начала часа UTC -> запусков
         self._hits = collections.deque()  # monotonic-метки принятых POST
         self._lock = threading.Lock()
 
-    def snapshot(self):
-        with self._lock:
-            return {"installs": self._installs, "launches": self._launches}
+    @staticmethod
+    def _iso(epoch):
+        if epoch is None:
+            return None
+        return datetime.fromtimestamp(
+            epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def increment(self, kind, now=None):
-        """(принято, снимок чисел, retry_after_сек) для одного POST."""
+    def _snapshot_locked(self, wall_now):
+        # Часовые корзины только за последние 24 часа, старые выбрасываем.
+        current_hour = int(wall_now // 3600) * 3600
+        oldest = current_hour - 23 * 3600
+        self._launches_by_hour = {
+            hour: count for hour, count in self._launches_by_hour.items()
+            if hour >= oldest}
+        by_hour = {}
+        for offset in range(24):
+            hour = oldest + offset * 3600
+            by_hour[self._iso(hour)] = self._launches_by_hour.get(hour, 0)
+        return {"installs": self._installs,
+                "launches": self._launches,
+                "last_install_at": self._iso(self._last_install_at),
+                "last_launch_at": self._iso(self._last_launch_at),
+                "launches_by_hour": by_hour}
+
+    def snapshot(self, wall_now=None):
+        if wall_now is None:
+            wall_now = time.time()
+        with self._lock:
+            return self._snapshot_locked(wall_now)
+
+    def increment(self, kind, now=None, wall_now=None):
+        """(принято, снимок статистики, retry_after_сек) для одного POST."""
         if kind not in ("install", "launch"):
             raise ValueError("kind должен быть install или launch")
         if now is None:
             now = time.monotonic()
+        if wall_now is None:
+            wall_now = time.time()
         with self._lock:
             cutoff = now - self.window
             while self._hits and self._hits[0] <= cutoff:
                 self._hits.popleft()
-            snapshot = {"installs": self._installs,
-                        "launches": self._launches}
             if len(self._hits) >= self.limit:
                 retry_after = max(1, int(self._hits[0] + self.window - now + 0.999))
-                return False, snapshot, retry_after
+                return False, self._snapshot_locked(wall_now), retry_after
             self._hits.append(now)
             if kind == "install":
                 self._installs += 1
+                self._last_install_at = wall_now
             else:
                 self._launches += 1
-            return True, {"installs": self._installs,
-                          "launches": self._launches}, 0
+                self._last_launch_at = wall_now
+                hour = int(wall_now // 3600) * 3600
+                self._launches_by_hour[hour] = \
+                    self._launches_by_hour.get(hour, 0) + 1
+            return True, self._snapshot_locked(wall_now), 0
 
 
 _stats_counter = SchoolStatsCounter()
