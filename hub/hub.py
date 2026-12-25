@@ -40,11 +40,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 try:
     from telegram_storage import TelegramStorage, TelegramError
     import school_ws
-    import proxy_xray
 except ImportError:  # запуск как модуль пакета
     from hub.telegram_storage import TelegramStorage, TelegramError
     from hub import school_ws
-    from hub import proxy_xray
 
 INSTABOX_API = "https://api.instabox.sh"
 PRIZED_API = "https://api.prized.dev/api/v1"
@@ -840,8 +838,6 @@ class HubHandler(BaseHTTPRequestHandler):
         if path == EASTEREGG_PATH or path == STATS_PATH \
                 or path.startswith(STATS_PATH + "/"):
             return  # пасхалка и статистика анонимны: факт запроса не логируем
-        if proxy_xray.proxy_path() and path == proxy_xray.proxy_path():
-            return  # секретный путь прокси в логи не пишем
         log("{} {} {}".format(self.command, urllib.parse.urlparse(self.path).path, fmt % args))
 
     # --- помощники -------------------------------------------------------
@@ -1075,19 +1071,6 @@ class HubHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        if proxy_xray.proxy_path() and path == proxy_xray.proxy_path():
-            # Личный прокси: WebSocket-апгрейд прозрачно уходит в Xray.
-            # Без апгрейда путь неотличим от несуществующего.
-            upgrade = (self.headers.get("Upgrade") or "").lower()
-            if upgrade != "websocket":
-                self._send(404, {"error": "не найдено"})
-                return
-            try:
-                proxy_xray.handle_ws_upgrade(
-                    self, school_ws.drain_buffered)
-            except Exception as exc:
-                log("proxy ws error: {}".format(type(exc).__name__))
-            return
         if path == school_ws.WS_PATH:
             try:
                 self._handle_school_ws()
@@ -1362,7 +1345,6 @@ def main():
     if not env("AGENT_TOKEN"):
         log("ВНИМАНИЕ: AGENT_TOKEN не задан, агенты не смогут подключиться")
     load_stats_from_b2()
-    proxy_xray.start_proxy()
     server = ThreadingHTTPServer(("0.0.0.0", port), HubHandler)
     # Долгие WebSocket-подключения игры не должны мешать остановке процесса.
     server.daemon_threads = True

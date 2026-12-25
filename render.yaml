@@ -25,9 +25,3 @@ services:
         sync: false
       - key: TELEGRAM_CHAT_ID
         sync: false
-      - key: PROXY_WS_PATH
-        sync: false
-      - key: PROXY_UUID
-        sync: false
-      - key: PROXY_DECRYPTION
-        sync: false
