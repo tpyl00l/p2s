@@ -234,10 +234,170 @@ class SchoolStatsCounter:
                 hour = int(wall_now // 3600) * 3600
                 self._launches_by_hour[hour] = \
                     self._launches_by_hour.get(hour, 0) + 1
-            return True, self._snapshot_locked(wall_now), 0
+            snapshot = self._snapshot_locked(wall_now)
+            state = self._state_locked()
+        _schedule_stats_save(state)
+        return True, snapshot, 0
+
+    def _state_locked(self):
+        return {"installs": self._installs, "launches": self._launches,
+                "last_install_at": self._last_install_at,
+                "last_launch_at": self._last_launch_at,
+                "launches_by_hour": {str(h): c for h, c in
+                                     self._launches_by_hour.items()}}
+
+    def state(self):
+        with self._lock:
+            return self._state_locked()
+
+    def restore(self, state):
+        with self._lock:
+            self._installs = max(0, int(state.get("installs") or 0))
+            self._launches = max(0, int(state.get("launches") or 0))
+            self._last_install_at = state.get("last_install_at")
+            self._last_launch_at = state.get("last_launch_at")
+            self._launches_by_hour = {
+                int(h): int(c) for h, c in
+                (state.get("launches_by_hour") or {}).items()}
 
 
 _stats_counter = SchoolStatsCounter()
+
+# --- персистентность статистики в Backblaze B2 (опционально) ----------------
+# Без B2_* в окружении поведение прежнее: счётчики только в памяти.
+# С B2_* состояние пишется объектом school-stats.json (только общие числа,
+# никаких данных устройств) и восстанавливается при старте хаба, поэтому
+# рестарт Render больше не обнуляет статистику. Первый запуск без объекта
+# в B2 берёт начальные числа из STATS_SEED_INSTALLS / STATS_SEED_LAUNCHES,
+# чтобы уже накопленные значения не потерялись при включении.
+_stats_save_lock = threading.Lock()
+_stats_save_pending = {"state": None, "timer": None}
+
+
+def _stats_b2_config():
+    key_id = env("B2_KEY_ID").strip()
+    app_key = env("B2_APP_KEY").strip()
+    bucket = (env("STATS_B2_BUCKET") or env("B2_BUCKET")).strip()
+    endpoint = env("B2_ENDPOINT").strip()
+    if not all([key_id, app_key, bucket, endpoint]):
+        return None
+    endpoint = endpoint.replace("https://", "").replace("http://", "").strip("/")
+    region = env("B2_REGION").strip()
+    if not region:
+        parts = endpoint.split(".")
+        region = parts[1] if len(parts) > 2 and parts[0] == "s3" else "us-west-004"
+    obj = (env("STATS_B2_OBJECT") or "school-stats.json").strip()
+    return key_id, app_key, bucket, endpoint, region, obj
+
+
+def _sigv4_headers(method, host, path, payload, region, access_key, secret_key):
+    now = datetime.now(timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(payload).hexdigest()
+    canonical_headers = (
+        "content-type:application/json\nhost:{}\n"
+        "x-amz-content-sha256:{}\nx-amz-date:{}\n"
+    ).format(host, payload_hash, amz_date)
+    signed_headers = "content-type;host;x-amz-content-sha256;x-amz-date"
+    canonical_request = "\n".join(
+        [method, path, "", canonical_headers, signed_headers, payload_hash])
+    scope = "{}/{}/s3/aws4_request".format(date_stamp, region)
+    string_to_sign = "\n".join([
+        "AWS4-HMAC-SHA256", amz_date, scope,
+        hashlib.sha256(canonical_request.encode()).hexdigest()])
+
+    def sign(key, msg):
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+    k = sign(("AWS4" + secret_key).encode(), date_stamp)
+    k = sign(k, region)
+    k = sign(k, "s3")
+    k = sign(k, "aws4_request")
+    signature = hmac.new(k, string_to_sign.encode(), hashlib.sha256).hexdigest()
+    return {"Content-Type": "application/json",
+            "x-amz-content-sha256": payload_hash,
+            "x-amz-date": amz_date,
+            "Authorization": (
+                "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, "
+                "Signature={}").format(access_key, scope, signed_headers,
+                                       signature)}
+
+
+def _stats_b2_request(method, payload=b""):
+    cfg = _stats_b2_config()
+    if cfg is None:
+        return None
+    key_id, app_key, bucket, endpoint, region, obj = cfg
+    host = "{}.{}".format(bucket, endpoint)
+    path = "/" + urllib.parse.quote(obj)
+    headers = _sigv4_headers(method, host, path, payload, region,
+                              key_id, app_key)
+    request = urllib.request.Request(
+        "https://{}{}".format(host, path),
+        data=payload if method == "PUT" else None,
+        headers=headers, method=method)
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return response.read()
+
+
+def _restore_stats_seed():
+    seed = {"installs": env("STATS_SEED_INSTALLS"),
+            "launches": env("STATS_SEED_LAUNCHES")}
+    if seed["installs"] or seed["launches"]:
+        _stats_counter.restore(seed)
+        log("статистика игры: начальные числа взяты из STATS_SEED_*")
+        return True
+    return False
+
+
+def load_stats_from_b2():
+    if _stats_b2_config() is None:
+        # B2 ещё не подключён: seed всё равно применяем, иначе рестарт
+        # при деплое обнулит уже накопленные счётчики.
+        return _restore_stats_seed()
+    try:
+        raw = _stats_b2_request("GET")
+        _stats_counter.restore(json.loads(raw.decode("utf-8")))
+        log("статистика игры восстановлена из B2")
+        return True
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            log("статистика игры: B2 GET HTTP {}, старт с нуля".format(exc.code))
+            return False
+    except Exception as exc:  # сеть/JSON: не роняем хаб ради счётчиков
+        log("статистика игры: не удалось прочитать B2 ({}), старт с нуля"
+            .format(type(exc).__name__))
+        return False
+    if _restore_stats_seed():
+        _schedule_stats_save(_stats_counter.state())
+    return True
+
+
+def _flush_stats_save():
+    with _stats_save_lock:
+        state = _stats_save_pending["state"]
+        _stats_save_pending["state"] = None
+        _stats_save_pending["timer"] = None
+    if state is None:
+        return
+    try:
+        _stats_b2_request("PUT", json.dumps(state).encode("utf-8"))
+    except Exception as exc:
+        log("статистика игры: не удалось записать в B2 ({})"
+            .format(type(exc).__name__))
+
+
+def _schedule_stats_save(state):
+    if _stats_b2_config() is None:
+        return
+    with _stats_save_lock:
+        _stats_save_pending["state"] = state
+        if _stats_save_pending["timer"] is None:
+            timer = threading.Timer(5.0, _flush_stats_save)
+            timer.daemon = True
+            _stats_save_pending["timer"] = timer
+            timer.start()
 
 
 # ---------------------------------------------------------------------------
@@ -1184,6 +1344,7 @@ def main():
         log("ВНИМАНИЕ: PANEL_PASSWORD не задан, вход в панель невозможен")
     if not env("AGENT_TOKEN"):
         log("ВНИМАНИЕ: AGENT_TOKEN не задан, агенты не смогут подключиться")
+    load_stats_from_b2()
     server = ThreadingHTTPServer(("0.0.0.0", port), HubHandler)
     # Долгие WebSocket-подключения игры не должны мешать остановке процесса.
     server.daemon_threads = True
